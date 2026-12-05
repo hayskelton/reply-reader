@@ -1,0 +1,69 @@
+:root {
+  --rr-word-fill: #aaadfa;
+  --rr-sentence-fill: #e0dffe;
+}
+
+::highlight(rr-spoken-sentence) {
+  background-color: var(--rr-sentence-fill);
+  color: #171720;
+}
+
+::highlight(rr-spoken-word) {
+  background-color: var(--rr-word-fill);
+  color: #171720;
+}
+
+/* Custom Highlights supply the text ranges and the accessible fallback. On
+   light pages the canvas supplies the rounded fills behind the visible ink. */
+html[data-rr-rounded-paint] ::highlight(rr-spoken-word),
+html[data-rr-rounded-paint] ::highlight(rr-spoken-sentence) {
+  background-color: transparent;
+}
+
+html > canvas[data-rr-rounded-overlay] {
+  position: fixed !important;
+  pointer-events: none !important;
+  z-index: 2147483644 !important;
+  display: block !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  mix-blend-mode: multiply;
+}
+
+html > button[data-rr-return-word] {
+  all: initial;
+  box-sizing: border-box;
+  position: fixed;
+  z-index: 2147483645;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px 4px 9px;
+  border: 1px solid #e3e2ed;
+  border-radius: 24px;
+  box-shadow: 0 2px 9px #24213a26;
+  color: #181724;
+  background: #fff;
+  font: 600 15px/1.35 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+html > button[data-rr-return-word] > span:last-child {
+  display: block;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: var(--rr-word-fill);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+html > button[data-rr-return-word]:focus-visible { outline: 2px solid #5550a4; }
+
+html[data-reply-reader-draft-selection] .wiki-content .ak-editor-content-area .ProseMirror::selection,
+html[data-reply-reader-draft-selection] .wiki-content .ak-editor-content-area .ProseMirror *::selection {
+  background-color: transparent !important;
+  color: inherit !important;
+}

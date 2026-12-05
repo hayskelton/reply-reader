@@ -1,0 +1,750 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+internal static class DiagnosticsCheck
+{
+    private const string Reply = "fixture_reply_text";
+    private const string Key = "sk-fixture-key";
+    private const string Secret = "fixture_secret";
+    private static readonly string UnsafeMessage = Reply + " " + Key + " " + Secret + "\r\nforged_entry";
+
+    internal static int Verify(string reportPath)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "CodexReplyReaderDiagnostics-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            CheckRealtime();
+            CheckPassages();
+            CheckChromePlaybackControls();
+            CheckReadTarget();
+            CheckOpeningBuffer();
+            CheckNarrationText();
+            File.WriteAllLines(reportPath, Exercise(folder));
+            return 0;
+        }
+        catch (CheckFailed error)
+        {
+            File.WriteAllText(reportPath, error.Message);
+            return 1;
+        }
+        catch (Exception error)
+        {
+            File.WriteAllText(reportPath, "Diagnostics verification failed (" + error.GetType().Name + ").");
+            return 1;
+        }
+        finally
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static void CheckPlaybackButtonPositions(bool vertical)
+    {
+        using (var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false))
+        {
+            Rectangle horizontal = tile.Bounds;
+            if (vertical)
+            {
+                var option = tile.ContextMenuStrip.Items.OfType<System.Windows.Forms.ToolStripMenuItem>()
+                    .Single(item => item.Text == "Vertical layout");
+                option.PerformClick();
+                Check(tile.IsVertical && tile.Width * 2 < horizontal.Width && tile.Height > horizontal.Height);
+                Check(tile.Right == horizontal.Right);
+            }
+            tile.Sync(Program.DefaultRate, "Reading with Marin");
+            var buttons = tile.Controls.OfType<System.Windows.Forms.Button>()
+                .Where(button => button.Text == "Pause" || button.Text == "Stop").ToArray();
+            Check(buttons.Length == 2 && buttons.All(button => tile.ClientRectangle.Contains(button.Bounds)));
+            if (vertical) Check(buttons.Single(button => button.Text == "Stop").Top > buttons.Single(button => button.Text == "Pause").Bottom);
+            var positions = buttons.Select(button => tile.PointToScreen(button.Location)).ToArray();
+
+            tile.UpdateReadingStrip(true, new[] { "Current", "word" }, 0, null);
+            Check(positions.SequenceEqual(buttons.Select(button => tile.PointToScreen(button.Location))));
+            Check(System.Windows.Forms.Screen.FromRectangle(tile.Bounds).WorkingArea.Contains(tile.Bounds));
+            Rectangle expectedWord;
+            using (var image = tile.CaptureReadingStrip(out expectedWord))
+            {
+                Check(image != null && !expectedWord.IsEmpty);
+                Check(PageSampleCheck.CompareStrip(image, new[] { expectedWord }, true) == PageSampleResult.Matched);
+            }
+
+            tile.UpdateReadingStrip(false, null, -1, null);
+            Check(positions.SequenceEqual(buttons.Select(button => tile.PointToScreen(button.Location))));
+            if (vertical)
+            {
+                tile.SetVertical(false);
+                Check(!tile.IsVertical && tile.Size == horizontal.Size && tile.Right == horizontal.Right);
+            }
+        }
+    }
+
+    private static void CheckInitialPlaybackSpeed(string folder)
+    {
+        string paceFile = Path.Combine(folder, "pace.txt");
+        Check(ReaderPanel.PlaybackSpeed(ReplyReader.LoadRate(paceFile, false)) == 1.0);
+        Check(ReplyReader.LoadRate(paceFile, true) == Program.DefaultRate);
+
+        int preferred = ReaderPanel.RateForSpeed(2.5);
+        File.WriteAllText(paceFile, preferred.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Check(ReaderPanel.PlaybackSpeed(ReplyReader.LoadRate(paceFile, false)) == 1.0);
+        Check(ReplyReader.LoadRate(paceFile, true) == preferred);
+    }
+
+    private static void CheckPauseWhilePreparingAudio()
+    {
+        string state = null;
+        using (var player = new PlaybackTransport((text, active) => state = text,
+            (message, error) => { throw new InvalidOperationException(message, error); }))
+        {
+            player.Start(new SpeechBuffer(2), 1);
+            Check(state == "Preparing playback");
+            Check(player.TogglePause() && state == "Paused");
+            player.MoveSection(1);
+            Check(state == "Paused");
+            Check(player.TogglePause() && state == "Preparing playback");
+            player.Stop();
+            Check(!player.TogglePause());
+        }
+    }
+
+    private static void CheckChromePlaybackControls()
+    {
+        var frame = new Dictionary<string, object> { { "type", "control" }, { "session", "check.1" } };
+        int rate;
+        foreach (string action in new[] { "pause", "resume", "skipBack", "skipForward" })
+        {
+            frame["action"] = action;
+            Check(ChromeNativeBridge.ValidControl(frame, out rate));
+        }
+        frame["action"] = "setSpeed";
+        foreach (int supported in ReaderPanel.Rates)
+        {
+            frame["speed"] = ReaderPanel.PlaybackSpeed(supported);
+            Check(ChromeNativeBridge.ValidControl(frame, out rate) && rate == supported);
+        }
+        foreach (object invalid in new object[] { 4, "2.5", true, null, double.NaN })
+        {
+            frame["speed"] = invalid;
+            Check(!ChromeNativeBridge.ValidControl(frame, out rate));
+        }
+        frame["action"] = "resume";
+        Check(!ChromeNativeBridge.ValidControl(frame, out rate));
+        frame.Remove("speed");
+        frame["action"] = "unexpected";
+        Check(!ChromeNativeBridge.ValidControl(frame, out rate));
+        frame["action"] = "pause";
+        frame["session"] = "";
+        Check(!ChromeNativeBridge.ValidControl(frame, out rate));
+
+        var timing = new ChromePlaybackTiming(string.Join(" ", Enumerable.Repeat("word", 100)));
+        timing.StartAt(0);
+        Check(timing.Duration(5, false) == 40 && timing.Duration(50, false) == 50);
+        timing.Observe(50, 5); // word 10 at 5 seconds calibrates this recording
+        Check(timing.Duration(0, false) == 50 && timing.OffsetAt(25) == 250);
+        timing.StartAt(250);
+        Check(timing.OffsetAt(-25) == 0 && timing.OffsetAt(500) == 495);
+        Check(timing.Duration(13.25, true) == 13.25);
+
+        string state = null;
+        int outputs = 0;
+        using (var transport = new PlaybackTransport((text, active) => state = text,
+            (message, error) => { throw new InvalidOperationException(message, error); },
+            () => { outputs++; throw new InvalidOperationException("Unexpected device access"); }))
+        {
+            var audio = new SpeechBuffer();
+            audio.Append(new byte[40 * SpeechAudio.BytesPerSecond]);
+            Check(!audio.IsComplete);
+            audio.Finish();
+            transport.Start(audio, 2.5, startPaused: true);
+            Check(audio.IsComplete && transport.IsPaused && state == "Paused" && transport.ListenerSeconds == 0);
+            Check(transport.SeekBuffered(transport.ListenerSeconds.Value + 10 * transport.Speed, true));
+            Check(transport.ListenerSeconds == 25 && transport.IsPaused && outputs == 0);
+            transport.SetSpeed(2);
+            Check(transport.SeekBuffered(transport.ListenerSeconds.Value - 10 * transport.Speed, true));
+            Check(transport.ListenerSeconds == 5 && transport.IsPaused);
+            Check(!transport.SeekBuffered(40, true) && !transport.SeekBuffered(-1, true) && outputs == 0);
+        }
+
+        int completed = 0, staleCompleted = 0, errors = 0;
+        using (var transport = new PlaybackTransport((text, active) => { }, (message, error) => errors++,
+            () => { throw new InvalidOperationException("Synthetic device failure"); }))
+        {
+            var stale = new SpeechBuffer();
+            transport.Start(stale, 1, onCompleted: () => staleCompleted++);
+            transport.Stop();
+            stale.Finish();
+            // Reaching the generated end from the last section exercises the normal drain
+            // callback with real source bytes and no physical output or waiting on a clock.
+            var end = new SpeechBuffer(2);
+            end.Append(new byte[2]);
+            end.BeginSection(1);
+            end.Finish();
+            transport.Start(end, 1, onCompleted: () => completed++, startPaused: true);
+            transport.MoveSection(1);
+            Check(transport.TogglePause() && completed == 1 && staleCompleted == 0 && errors == 0);
+            transport.Start(end, 1, onCompleted: () => completed++);
+            Check(errors == 1 && completed == 1 && staleCompleted == 0);
+        }
+    }
+
+    private static void CheckLookahead()
+    {
+        Check(SpeechLookahead.Window(1) == 60 && SpeechLookahead.Window(0.75) == 60 && SpeechLookahead.Window(2) == 90 &&
+            SpeechLookahead.Window(3) == 135);
+        Check(SpeechLookahead.ShouldWait(60, 0, 1) && SpeechLookahead.ShouldWait(100, 10, 1));
+        Check(!SpeechLookahead.ShouldWait(59.9, 0, 1) && !SpeechLookahead.ShouldWait(100, 41, 1));
+        Check(!SpeechLookahead.ShouldWait(1000, null, 1));
+        Check(SpeechLookahead.ShouldWait(90, 0, 2) && !SpeechLookahead.ShouldWait(90, 0, 3));
+
+        // Pause before any device exists, so the transport holds position 0 without audio hardware.
+        string state = null;
+        using (var player = new PlaybackTransport((text, active) => state = text,
+            (message, error) => { throw new InvalidOperationException(message, error); }))
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+        {
+            var audio = new SpeechBuffer(3);
+            player.Start(audio, 1);
+            Check(player.TogglePause() && state == "Paused" && player.ListenerSeconds == 0);
+            audio.BeginSection(0);
+            int chunks = 0;
+            var generator = Task.Run(async () => {
+                while (true)
+                {
+                    await SpeechLookahead.WaitAsync(audio, player, deadline, () => false);
+                    audio.Append(new byte[SpeechAudio.BytesPerSecond * 10]);
+                    chunks++;
+                    await Task.Delay(10, deadline.Token);
+                }
+            });
+            Thread.Sleep(500);
+            Check(chunks == 6 && audio.BufferedSeconds == 60 && !generator.IsCompleted);
+            Thread.Sleep(300);
+            Check(chunks == 6);
+
+            // A faster pace widens the window, so generation resumes without a device.
+            player.SetSpeed(2);
+            Thread.Sleep(500);
+            Check(chunks == 9 && player.ListenerSeconds == 0);
+
+            // A jump to a generated section is measured from its start; one to a section
+            // that is not generated yet must not wait for the listener.
+            audio.BeginSection(1);
+            player.MoveSection(1);
+            Check(player.ListenerSeconds == 90);
+            player.MoveSection(1);
+            Check(player.ListenerSeconds == null && !SpeechLookahead.ShouldWait(audio.BufferedSeconds, player.ListenerSeconds, 1));
+            Thread.Sleep(300);
+            Check(chunks > 9);
+
+            deadline.Cancel();
+            try { generator.GetAwaiter().GetResult(); Check(false); }
+            catch (OperationCanceledException) { }
+        }
+        using (var player = new PlaybackTransport((text, active) => { }, (message, error) => { }))
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+        {
+            var audio = new SpeechBuffer();
+            player.Start(audio, 1);
+            player.TogglePause();
+            audio.Append(new byte[SpeechAudio.BytesPerSecond * 61]);
+            bool abandon = false;
+            var waiting = SpeechLookahead.WaitAsync(audio, player, deadline, () => abandon);
+            Thread.Sleep(700);
+            // The per-request deadline is disarmed while idle, so it cannot fire during the wait.
+            Check(!waiting.IsCompleted && !deadline.IsCancellationRequested);
+            abandon = true;
+            Check(waiting.Wait(1000));
+
+            waiting = SpeechLookahead.WaitAsync(audio, player, deadline, () => false);
+            Thread.Sleep(250);
+            Check(!waiting.IsCompleted);
+            deadline.Cancel();
+            Check(Task.WhenAny(waiting, Task.Delay(1000)).Result == waiting && waiting.IsCanceled);
+            audio.Finish();
+            player.Stop();
+        }
+    }
+
+    private static void CheckSentenceScreenshot()
+    {
+        var sentence = new[] { new Rectangle(10, 10, 80, 20) };
+        using (var image = new Bitmap(120, 40, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+        using (var graphics = Graphics.FromImage(image))
+        {
+            graphics.Clear(Color.White);
+            Check(PageSampleCheck.SentenceCheck(image, sentence) == "missing");
+            Check(PageSampleCheck.SentenceCheck(image, null) == "unknown");
+            Check(PageSampleCheck.SentenceCheck(image, new[] { new Rectangle(500, 500, 80, 20) }) == "unknown");
+            using (var tint = new SolidBrush(Color.FromArgb((int)Math.Round(255 * PageHighlight.SentenceOpacity), PageHighlight.Tint)))
+                graphics.FillRectangle(tint, sentence[0]);
+            Check(PageSampleCheck.SentenceCheck(image, sentence) == "shown");
+            graphics.FillRectangle(Brushes.White, new Rectangle(50, 10, 40, 20));
+            Check(PageSampleCheck.SentenceCheck(image, sentence) == "partial");
+        }
+    }
+
+    // Windows widens a narrow top-level window when its handle is created unless the form allows it.
+    private static void CheckVerticalPlayer()
+    {
+        var area = new Rectangle(-1920, 0, 1920, 1080);
+        Check(ReaderTile.AnchoredLeft(-140, 130, 84, area) == -94);
+        Check(ReaderTile.AnchoredLeft(-1910, 130, 84, area) == -1910);
+        using (var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false))
+        {
+            tile.SetVertical(true);
+            int expected = tile.Width;
+            Check(tile.Handle != IntPtr.Zero && tile.Width == expected && tile.ClientSize.Width == expected);
+            var collapsed = tile.Bounds;
+            Check(collapsed.Height > 2 * collapsed.Width);
+            var buttons = tile.Controls.OfType<System.Windows.Forms.Button>().ToArray();
+            var read = buttons.Single(button => button.Text == "Read");
+            var stop = buttons.Single(button => button.Text == "Stop");
+            Point readPosition = tile.PointToScreen(read.Location), stopPosition = tile.PointToScreen(stop.Location);
+            SendMessage(read.Handle, 0x0200, IntPtr.Zero, new IntPtr((8 << 16) | 8));
+            Check(tile.Height > collapsed.Height && tile.Width == collapsed.Width);
+            Check(tile.PointToScreen(read.Location) == readPosition && tile.PointToScreen(stop.Location) == stopPosition);
+            foreach (string label in new[] { "Prev", "Next", "−", "+", "Settings" })
+                Check(tile.ClientRectangle.Contains(buttons.Single(button => button.Text == label).Bounds));
+        }
+    }
+
+    private static void CheckPlaybackButtonPress(bool vertical)
+    {
+        int pause = 0, stop = 0;
+        using (var tile = new ReaderTile(() => pause++, () => stop++, step => { }, step => { }, false))
+        {
+            tile.SetVertical(vertical);
+            tile.Sync(Program.DefaultRate, "Reading with Marin");
+            var buttons = tile.Controls.OfType<System.Windows.Forms.Button>().ToArray();
+            var pauseButton = buttons.Single(button => button.Text == "Pause");
+            var stopButton = buttons.Single(button => button.Text == "Stop");
+            var point = new IntPtr((8 << 16) | 8);
+            SendMessage(pauseButton.Handle, 0x0201, new IntPtr(1), point);
+            Check(pause == 1);
+            SendMessage(pauseButton.Handle, 0x0202, IntPtr.Zero, point);
+            Check(pause == 1);
+            SendMessage(stopButton.Handle, 0x0201, new IntPtr(1), point);
+            Check(stop == 1);
+            SendMessage(stopButton.Handle, 0x0202, IntPtr.Zero, point);
+            Check(stop == 1);
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    private static void CheckNarrationText()
+    {
+        const string reply = "## Friday checklist ##\n\n" +
+            "- **Check the variance.** [Supporting workpaper](<C:/Docs/Workpaper (final).xlsx:3>)\n" +
+            "2. [x] Open the report and compare $42.50 with last month.\n" +
+            "> Use \u0060FY2027_total\u0060 for the comparison.\n\n" +
+            "Sources: [Source](https://example.test/data) · <https://example.test/support>.\n" +
+            "::created-thread{threadId=\"internal-id\"}\n" +
+            "\uE200cite\uE202source-id\uE201";
+        var spoken = ReadingSections.Split(reply, true);
+        Check(spoken.SequenceEqual(new[] { "Friday checklist", "Check the variance.",
+            "Open the report and compare $42.50 with last month.\nUse FY2027_total for the comparison." }));
+        Check(ReadingSections.OpeningForBuffer(spoken[1]) == "Check the variance.");
+        Check(ReadingSections.Split("[Supporting reference](https://example.test)", true).Count == 0);
+        Check(ReadingSections.Split("\uFFFC", false).Count == 0);
+        Check(ReadingSections.Split("1.\tCheck the variance.\n• Review the record.", false)
+            .SequenceEqual(new[] { "Check the variance.", "Review the record." }));
+        const string rendered = "2. Check the variance.\nhttps://example.test/source";
+        var words = new PageWords(ReadingSections.MaskRenderedMarkers(rendered));
+        var span = words.IndexSections(new[] { "Check the variance." })[0];
+        Check(span.HasWords && words.At(span.Start).Index == rendered.IndexOf("Check", StringComparison.Ordinal));
+    }
+
+    private static void CheckOpeningBuffer()
+    {
+        const string firstSection = "Dr. Shah is ready. The rest follows.";
+        string opening = ReadingSections.OpeningForBuffer(firstSection);
+        Check(opening == "Dr. Shah is ready.");
+        Check(firstSection.Substring(opening.Length).TrimStart() == "The rest follows.");
+        Check(ReadingSections.OpeningForBuffer("A short heading") == "A short heading");
+        Check(ReadingSections.OpeningForBuffer(new string('x', 241)) == null);
+        Check(ReadingSections.OpeningForBuffer("Heading " + new string('x', 250)) == "Heading");
+        Check(ReadingSections.OpeningForBuffer("\u0060\u0060\u0060cs\nint x = 1;\n\u0060\u0060\u0060") == null);
+
+        var reed = new ChatTarget(new IntPtr(1), "Reed", new[] { 1, 2 });
+        var clara = new ChatTarget(new IntPtr(1), "Clara", new[] { 1, 3 });
+        var claude = new ChatTarget(new IntPtr(1), "Reed", new[] { 1, 2 }, isClaudeCode: true);
+        var buffer = new PreparedOpening(reed, firstSection, opening, new byte[] { 1, 2 });
+        Check(buffer.Matches(new ReplyLookupResult(firstSection, target: reed)));
+        Check(!buffer.Matches(new ReplyLookupResult(firstSection, target: clara)));
+        Check(!buffer.Matches(new ReplyLookupResult(firstSection, target: claude)));
+        Check(!buffer.Matches(new ReplyLookupResult(firstSection + " Revised.", target: reed)));
+        Check(!buffer.Matches(new ReplyLookupResult(firstSection, selected: true, target: reed)));
+        CheckOpeningCache();
+    }
+
+    private static void CheckOpeningCache()
+    {
+        var cache = new OpeningCache();
+        byte[] audio;
+        Check(!cache.TryGet("One.", 0, out audio) && cache.ShouldAttempt("One.", 0));
+        cache.MarkAttempt("One.", 0);
+        Check(!cache.ShouldAttempt("One.", OpeningCache.RetryAfter - 1) && cache.ShouldAttempt("One.", OpeningCache.RetryAfter));
+        cache.Put("One.", new byte[] { 7, 8 }, 10);
+        Check(cache.TryGet("One.", 20, out audio) && audio.SequenceEqual(new byte[] { 7, 8 }));
+        Check(!cache.TryGet("Two.", 20, out audio) && !cache.TryGet("one.", 20, out audio));
+        Check(!cache.ShouldAttempt("One.", OpeningCache.RetryAfter * 3) && cache.ShouldAttempt("Two.", 20));
+
+        cache = new OpeningCache();
+        for (int index = 0; index < OpeningCache.Capacity; index++) cache.Put("Opening " + index, new byte[] { (byte)index }, index);
+        Check(cache.TryGet("Opening 0", 50, out audio));
+        cache.Put("Opening 8", new byte[] { 8 }, 60);
+        Check(cache.TryGet("Opening 0", 70, out audio) && cache.TryGet("Opening 8", 70, out audio));
+        Check(!cache.TryGet("Opening 1", 70, out audio));
+        for (int index = 2; index < OpeningCache.Capacity; index++) Check(cache.TryGet("Opening " + index, 70, out audio));
+
+        cache = new OpeningCache();
+        cache.Put("Old.", new byte[] { 1 }, 100);
+        Check(cache.TryGet("Old.", 100 + OpeningCache.Lifetime, out audio));
+        Check(!cache.TryGet("Old.", 100 + OpeningCache.Lifetime + 1, out audio) && cache.ShouldAttempt("Old.", 100 + OpeningCache.Lifetime + 1));
+        cache.Put("Kept.", new byte[] { 2 }, 0);
+        cache.MarkAttempt("Failed.", 0);
+        cache.Clear();
+        Check(!cache.TryGet("Kept.", 1, out audio) && cache.ShouldAttempt("Failed.", 1));
+    }
+
+    private static void CheckReadTarget()
+    {
+        var shown = new ChatTarget(new IntPtr(1), "Reed", new[] { 1, 2 });
+        var current = new ChatTarget(new IntPtr(1), "Reed", new[] { 1, 2 });
+        var otherTitle = new ChatTarget(new IntPtr(1), "Clara", new[] { 1, 2 });
+        var sameTitle = new ChatTarget(new IntPtr(1), "Reed", new[] { 1, 3 });
+        var otherWindow = new ChatTarget(new IntPtr(2), "Reed", new[] { 1, 2 });
+        Check(ChatTarget.MatchesDisplay(shown, current, true));
+        Check(!ChatTarget.MatchesDisplay(shown, otherTitle, true));
+        Check(!ChatTarget.MatchesDisplay(shown, sameTitle, true));
+        Check(!ChatTarget.MatchesDisplay(shown, otherWindow, true));
+        Check(!ChatTarget.MatchesDisplay(shown, null, true));
+        Check(!ChatTarget.MatchesDisplay(null, current, true));
+        Check(ChatTarget.MatchesDisplay(null, current, false));
+    }
+
+    private static string Squash(IEnumerable<string> parts)
+    {
+        return Regex.Replace(string.Join("", parts), @"\s+", "");
+    }
+
+    private static void CheckPassages()
+    {
+        var sentences = new StringBuilder();
+        for (int number = 0; sentences.Length < 7933; number++) sentences.Append("Sentence number " + number + " says something plain. ");
+        string long7933 = sentences.ToString(0, 7933);
+        var passages = OpenAiSpeech.Passages(long7933).ToList();
+        Check(passages.Count >= 7 && passages.Count <= 9 &&
+            passages.All(p => p.Length <= OpenAiSpeech.TargetPassageLength && p.Length >= 300));
+        Check(Squash(passages) == Squash(new[] { long7933 }));
+        // Every cut but the last lands on a sentence end because one fits in each window.
+        Check(passages.Take(passages.Count - 1).All(p => p.EndsWith(".")));
+        Check(OpenAiSpeech.Passages("  Short text.  ").SequenceEqual(new[] { "Short text." }));
+        Check(!OpenAiSpeech.Passages("   ").Any());
+        string flat = string.Join(" ", Enumerable.Repeat("word", 400));
+        Check(OpenAiSpeech.Passages(flat).All(p => p.Length <= OpenAiSpeech.TargetPassageLength) &&
+            Squash(OpenAiSpeech.Passages(flat)) == Squash(new[] { flat }));
+        string lines = string.Join("\n", Enumerable.Repeat(new string('a', 100) + " b", 40));
+        Check(OpenAiSpeech.Passages(lines).Count() > 1 && Squash(OpenAiSpeech.Passages(lines)) == Squash(new[] { lines }));
+
+        // Include a word in each chunk to exercise surrogate-safe cuts of speakable text.
+        string run = "x" + string.Concat(Enumerable.Range(0, 2499).Select(i => i % 120 == 119 ? "xy" : "\uD83D\uDE00")) + "y";
+        var pieces = OpenAiSpeech.Passages(run).ToList();
+        Check(run.Length == 5000 && pieces.Count >= 5 && string.Concat(pieces) == run);
+        Check(pieces.All(p => p.Length <= OpenAiSpeech.TargetPassageLength && !char.IsHighSurrogate(p[p.Length - 1]) &&
+            !char.IsLowSurrogate(p[0])));
+
+        // Figures take much longer to say than prose, so number-heavy text is cut into shorter passages.
+        string figures = string.Join(" ", Enumerable.Repeat("4,231,889.12", 200));
+        var counted = OpenAiSpeech.Passages(figures).ToList();
+        Check(counted.All(p => p.Length <= 300) && Squash(counted) == Squash(new[] { figures }));
+        string prose = string.Join(" ", Enumerable.Repeat("plain words only", 70));
+        Check(prose.Length < OpenAiSpeech.TargetPassageLength && OpenAiSpeech.Passages(prose).Count() == 1);
+    }
+
+    private static void CheckRealtime()
+    {
+        var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+        string request = json.Serialize(OpenAiSpeech.RealtimeRequest(UnsafeMessage));
+        Check(request.Contains("\"conversation\":\"none\"") && request.Contains("\"output_modalities\":[\"audio\"]") &&
+            request.Contains("\"role\":\"assistant\"") && request.Contains("\"type\":\"output_text\"") && request.Contains("verbatim"));
+        string session = json.Serialize(OpenAiSpeech.RealtimeSession());
+        Check(session.Contains("\"voice\":\"marin\"") && session.Contains("\"rate\":24000") && session.Contains("\"effort\":\"minimal\""));
+
+        const string created = "{\"type\":\"response.created\",\"response\":{\"id\":\"voice1\"}}";
+        const string audio = "{\"type\":\"response.output_audio.delta\",\"response_id\":\"voice1\",\"delta\":\"AQI=\"}";
+        const string foreign = "{\"type\":\"response.output_audio.delta\",\"response_id\":\"different\",\"delta\":\"AwQ=\"}";
+        const string done = "{\"type\":\"response.done\",\"response\":{\"id\":\"voice1\",\"status\":\"completed\"}}";
+        const string partial = "{\"type\":\"response.done\",\"response\":{\"id\":\"voice1\",\"status\":\"incomplete\"}}";
+        const string transcript = "{\"type\":\"response.output_audio_transcript.done\",\"response_id\":\"voice1\",\"transcript\":\"fixture\"}";
+        var queue = new Queue<string>(new[] { created, foreign, audio, transcript, done });
+        Func<Task<Dictionary<string, object>>> next = () => Task.FromResult(
+            json.DeserializeObject(queue.Dequeue()) as Dictionary<string, object>);
+        var pcm = new List<byte>();
+        var marks = new List<string>();
+        string verified = null;
+        OpenAiSpeech.ReadRealtimeResponse(next, b => pcm.AddRange(b), CancellationToken.None, marks.Add,
+            t => verified = t).GetAwaiter().GetResult();
+        Check(pcm.SequenceEqual(new byte[] { 1, 2 }) && verified == "fixture");
+        Check(marks.SequenceEqual(new[] { "First audio received", "API finished" }));
+
+        foreach (var fixture in new[] { new[] { created, done }, new[] { created, audio, partial },
+            new[] { "{\"type\":\"error\",\"error\":{\"code\":\"" + Secret + "\"}}" } })
+        {
+            queue = new Queue<string>(fixture);
+            try
+            {
+                OpenAiSpeech.ReadRealtimeResponse(next, b => { }, CancellationToken.None, null).GetAwaiter().GetResult();
+                Check(false);
+            }
+            catch (OpenAiSpeechException error)
+            {
+                Check(error.Reason != SpeechError.EmptyText && !error.Message.Contains(Secret));
+                if (fixture.Length == 1) Check(error.ProviderCode == "unknown");
+            }
+        }
+
+        using (var canceled = new CancellationTokenSource())
+        {
+            canceled.Cancel();
+            try
+            {
+                OpenAiSpeech.ReadRealtimeResponse(next, b => { }, canceled.Token, null).GetAwaiter().GetResult();
+                Check(false);
+            }
+            catch (OperationCanceledException) { }
+        }
+    }
+
+    private static IEnumerable<string> Exercise(string folder)
+    {
+        int attempts = 0;
+        var lookup = new ReadRun(folder);
+        ReplyLookupResult result = ReplyReader.FindWithRetry(() => {
+            if (++attempts == 1) throw new System.Windows.Automation.ElementNotAvailableException();
+            return new ReplyLookupResult(null, failure: ReadReason.ReplyNotVerified);
+        }, () => true, CancellationToken.None);
+        Check(attempts == 2 && result.Failure == ReadReason.ReplyNotVerified);
+        lookup.Finish(ReadOutcome.Failed, result.Failure);
+
+        CheckSpeech(folder, (HttpStatusCode)429,
+            "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"" + Reply + " " + Key + "\"}}");
+        CheckSpeech(folder, HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"" + Secret + "\"}}");
+        CheckSpeech(folder, HttpStatusCode.BadGateway, UnsafeMessage);
+        CheckSpeech(folder, HttpStatusCode.ServiceUnavailable, new string('x', 8193));
+        CheckSpeech(folder, HttpStatusCode.OK, "");
+
+        var playback = new ReadRun(folder) { Stage = ReadStage.SpeechGeneration };
+        using (var transport = new PlaybackTransport((message, active) => { },
+            (message, error) => playback.Finish(ReadOutcome.Failed, ReadReason.PlaybackError, error, ReadStage.Playback),
+            () => { throw new InvalidOperationException(UnsafeMessage); }))
+        {
+            var audio = new SpeechBuffer();
+            audio.Append(new byte[SpeechAudio.BytesPerSecond]);
+            transport.Start(audio, 1);
+        }
+
+        var timedLookup = new ReadRun(folder);
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(20)))
+        {
+            var pending = new TaskCompletionSource<ReplyLookupResult>();
+            try { ReadRun.WaitForLookupAsync(pending.Task, deadline.Token).GetAwaiter().GetResult(); }
+            catch (TimeoutException error) { FinishInterrupted(timedLookup, error, deadline.Token); }
+        }
+        var timedSpeech = new ReadRun(folder) { Stage = ReadStage.SpeechGeneration };
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(20)))
+        using (var speech = new OpenAiSpeech(new HttpClient(new SpeechFixture()), () => Key))
+        {
+            try { speech.StreamAsync(Reply, bytes => { }, deadline.Token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException error) { FinishInterrupted(timedSpeech, error, deadline.Token); }
+        }
+        var timedStream = new ReadRun(folder) { Stage = ReadStage.SpeechGeneration };
+        using (var deadline = new CancellationTokenSource())
+        using (var speech = new OpenAiSpeech(new HttpClient(new SpeechFixture(
+            HttpStatusCode.OK, content: new StreamContent(new StalledAudio(deadline)))), () => Key))
+        {
+            try { speech.StreamAsync(Reply, bytes => { }, deadline.Token).GetAwaiter().GetResult(); }
+            catch (OpenAiSpeechException error) { FinishInterrupted(timedStream, error, deadline.Token); }
+        }
+
+        var stopped = new ReadRun(folder) { Stage = ReadStage.Playback };
+        stopped.Finish(ReadOutcome.Cancelled, ReadReason.UserStopped);
+        stopped.Finish(ReadOutcome.TimedOut, ReadReason.DeadlineExceeded);
+        var cancelled = new ReadRun(folder) { Stage = ReadStage.ActiveReplyLookup };
+        FinishInterrupted(cancelled, new OperationCanceledException(UnsafeMessage), CancellationToken.None);
+        var completed = new ReadRun(folder) { Stage = ReadStage.Playback, Chars = 1234, Requests = 7 };
+        completed.Measure(() => 95.24, () => 41.0);
+        completed.FirstAudio();
+        completed.Finish(ReadOutcome.Completed);
+
+        string[] lines = File.ReadAllLines(Path.Combine(folder, "run.log"));
+        string[] starts = lines.Where(line => line.Contains(" Read started | ")).ToArray();
+        string[] ends = lines.Where(line => line.Contains(" Read ended | ")).ToArray();
+        Check(starts.Length == 13 && ends.Length == starts.Length);
+        var ids = starts.Select(ReadId).ToArray();
+        Check(ids.Distinct().Count() == ids.Length && ids.SequenceEqual(ends.Select(ReadId)));
+        Check(ends[0].Contains("stage=ActiveReplyLookup outcome=Failed reason=ReplyNotVerified"));
+        Check(ends[1].Contains("stage=SpeechGeneration outcome=Failed reason=SpeechError speech_error=RequestRejected http_status=429 provider_code=insufficient_quota"));
+        Check(ends[2].Contains("http_status=401 provider_code=unknown"));
+        Check(ends[3].Contains("http_status=502 exception_type="));
+        Check(ends[4].Contains("http_status=503 exception_type="));
+        Check(ends[5].Contains("speech_error=IncompleteAudio http_status=200"));
+        Check(ends[6].Contains("stage=Playback outcome=Failed reason=PlaybackError exception_type=InvalidOperationException"));
+        Check(ends[7].Contains("stage=ActiveReplyLookup outcome=TimedOut"));
+        Check(ends[8].Contains("stage=SpeechGeneration outcome=TimedOut"));
+        Check(ends[9].Contains("stage=SpeechGeneration outcome=TimedOut reason=DeadlineExceeded speech_error=AudioStreamError http_status=200"));
+        Check(ends[10].Contains("stage=Playback outcome=Cancelled reason=UserStopped"));
+        Check(ends[11].Contains("stage=ActiveReplyLookup outcome=Cancelled reason=OperationCancelled"));
+        Check(ends[12].Contains("stage=Playback outcome=Completed"));
+        Check(ends[12].EndsWith(" chars=1234 requests=7 generated_s=95.2 played_s=95.2"));
+        Check(ends[0].EndsWith(" chars=0 requests=0 generated_s=0.0 played_s=0.0") &&
+            ends[6].Contains("exception_type=InvalidOperationException chars=0"));
+        // The structured event log mirrors every run.log line and adds one summary row per read.
+        string[] events = Directory.GetFiles(folder, "events-*.jsonl").SelectMany(File.ReadAllLines).ToArray();
+        var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+        var rows = events.Select(line => json.Deserialize<System.Collections.Generic.Dictionary<string, object>>(line)).ToArray();
+        Check(rows.Length >= lines.Length + ids.Length && rows.All(row => row.ContainsKey("ts") && row.ContainsKey("session") &&
+            row.ContainsKey("build") && row.ContainsKey("seq") && row.ContainsKey("event")));
+        var summaries = rows.Where(row => (string)row["event"] == "read_summary").ToArray();
+        Check(summaries.Select(row => (string)row["read_id"]).SequenceEqual(ids));
+        Check((string)summaries[12]["outcome"] == "Completed" && Convert.ToInt32(summaries[12]["chars"]) == 1234 &&
+            Convert.ToDouble(summaries[12]["heard_share"]) == 1 && summaries[12].ContainsKey("first_audio_ms"));
+        Check((string)summaries[10]["reason"] == "UserStopped" && (string)summaries[0]["stage"] == "ActiveReplyLookup");
+        Check(rows.Count(row => (string)row["event"] == "read_ended" && row.ContainsKey("read_id")) == ids.Length);
+        Check(!events.Any(line => line.Contains(Reply) || line.Contains(Key) || line.Contains(UnsafeMessage)));
+        string lookupFile = File.ReadAllText(Path.Combine(folder, "last-reply-lookup-failure.txt"));
+        string timingFile = File.ReadAllText(Path.Combine(folder, "last-read-timing.txt"));
+        Check(ReadId(lookupFile) == ids[7] && ReadId(timingFile) == ids[12]);
+        using (var image = new Bitmap(1, 1))
+            PageSamples.Save(folder, image, 1, DateTimeOffset.Now, 1, 0,
+                new[] { new Rectangle(0, 0, 1, 1) }, PageSampleResult.Matched);
+        string sampleIndex = File.ReadAllText(Path.Combine(folder, "samples.tsv"));
+        Check(sampleIndex.Contains("Expected bounds in crop") && !sampleIndex.Contains("Expected word"));
+        Check(!PageSamples.ClaudeEnabled(folder));
+        PageSamples.SaveClaudeEnabled(folder, true);
+        Check(PageSamples.ClaudeEnabled(folder) && PageSamples.ReadAutomaticDeadline(folder) == DateTimeOffset.MinValue);
+        PageSamples.SaveClaudeEnabled(folder, false);
+        Check(!PageSamples.ClaudeEnabled(folder));
+        foreach (string saved in new[] { string.Join("\n", lines), lookupFile, timingFile, sampleIndex })
+            foreach (string sensitive in new[] { Reply, Key, Secret, "forged_entry" })
+                Check(!saved.Contains(sensitive));
+        CheckInitialPlaybackSpeed(folder);
+        CheckPauseWhilePreparingAudio();
+        CheckLookahead();
+        CheckPlaybackButtonPositions(false);
+        CheckPlaybackButtonPositions(true);
+        CheckPlaybackButtonPress(false);
+        CheckPlaybackButtonPress(true);
+        CheckVerticalPlayer();
+        CheckSentenceScreenshot();
+        return new[] {
+            "PASS: 13 unique read IDs, each with one terminal outcome. Late duplicate ignored.",
+            "PASS: lookup retry, HTTP errors, incomplete speech audio, audio-device failure, lookup and speech deadlines, cancellation, completion.",
+            "PASS: synthetic reply, key, arbitrary provider code, error bodies, and exception messages absent from diagnostic files.",
+            "PASS: screenshot index retains geometry and result without writing the expected word.",
+            "PASS: realtime framing, isolation, PCM ordering, errors and cancellation; HTTP fixtures also passed. No external request or credential file access.",
+            "PASS: Read holds on a changed chat title, window or conversation identity when the tile is visible.",
+            "PASS: The opening audio matches the exact full reply and chat, and selected text bypasses it.",
+            "PASS: Opening audio is cached by exact text (hit, miss, 2 minute attempt hold, LRU at 9 entries, 30 minute expiry, clear), so a focus flap cannot buy it twice.",
+            "PASS: Narration skips list markup, supporting links, and Codex directives while retaining prose and highlight offsets.",
+            "PASS: Chrome player accepts eight native speeds, skips ten playback seconds in paused PCM, and estimates unbuffered source words.",
+            "PASS: Startup selects 1× without FFmpeg and keeps a saved speed for when FFmpeg is available.",
+            "PASS: Both tile layouts keep Pause and Stop in place when the reading strip opens and closes.",
+            "PASS: The tall vertical player preserves its nearer screen edge and hover opens every transport control in place.",
+            "PASS: Pause and Stop dispatch once on the first press, and Pause holds pending playback.",
+            "PASS: Speech generation stops a window ahead of a paused listener, widens with pace, ignores an ungenerated jump target, and ends promptly; the Read ended record carries content-free spend figures.",
+            "PASS: The Claude Code screenshot setting persists independently and the rendered strip passes its highlight check.",
+            ""
+        }.Concat(ends);
+    }
+
+    private static void CheckSpeech(string folder, HttpStatusCode status, string body)
+    {
+        var run = new ReadRun(folder) { Stage = ReadStage.SpeechGeneration };
+        using (var speech = new OpenAiSpeech(new HttpClient(new SpeechFixture(status, body)), () => Key))
+        {
+            try { speech.StreamAsync(Reply, bytes => { }, CancellationToken.None).GetAwaiter().GetResult(); }
+            catch (OpenAiSpeechException error) { run.Finish(ReadOutcome.Failed, ReadReason.SpeechError, error); }
+        }
+    }
+
+    private static void FinishInterrupted(ReadRun run, Exception error, CancellationToken deadline)
+    {
+        ReadReason reason;
+        ReadOutcome outcome = ReadRun.ClassifyFailure(error, deadline, out reason);
+        run.Finish(outcome, reason, error);
+    }
+
+    private static string ReadId(string line)
+    {
+        Match id = Regex.Match(line, @"read_id=([0-9a-f]{32})\b");
+        Check(id.Success);
+        return id.Groups[1].Value;
+    }
+
+    private static void Check(bool condition, [CallerLineNumber] int line = 0)
+    {
+        if (!condition) throw new CheckFailed(line);
+    }
+
+    private sealed class CheckFailed : Exception
+    {
+        internal CheckFailed(int line) : base("Diagnostics assertion failed at DiagnosticsCheck.cs line " + line + ".") { }
+    }
+
+    private sealed class SpeechFixture : HttpMessageHandler
+    {
+        private readonly HttpStatusCode? status;
+        private readonly string body;
+        private readonly HttpContent content;
+
+        internal SpeechFixture(HttpStatusCode? status = null, string body = null, HttpContent content = null)
+        {
+            this.status = status;
+            this.body = body;
+            this.content = content;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (!status.HasValue)
+            {
+                await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
+                throw new InvalidOperationException();
+            }
+            return new HttpResponseMessage(status.Value) { Content = content ?? new StringContent(body, Encoding.UTF8, "application/json") };
+        }
+    }
+
+    private sealed class StalledAudio : MemoryStream
+    {
+        private readonly CancellationTokenSource deadline;
+
+        internal StalledAudio(CancellationTokenSource deadline) { this.deadline = deadline; }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(20));
+            return WaitForDeadline(token);
+        }
+
+        private static async Task<int> WaitForDeadline(CancellationToken token)
+        {
+            await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
+            return 0;
+        }
+    }
+}

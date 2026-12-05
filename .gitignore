@@ -1,0 +1,28 @@
+# This working folder also holds the live installation and private review evidence.
+# Track the source tree, build inputs, and repository documentation.
+*
+!/.gitignore
+!/AGENTS.md
+!/README.md
+!/.env.example
+!/.github/
+!/.github/README.md
+!/.github/workflows/
+!/.github/workflows/reply-reader-cloud.yml
+!/*.cs
+!/Build.ps1
+!/MakeIcon.py
+!/Reader.ico
+!/tests/
+!/tests/*.cs
+!/tests/*.ps1
+!/tests/*.cjs
+!/chrome/
+!/chrome/manifest.json
+!/chrome/*.js
+!/chrome/*.css
+!/chrome/Install-ChromeReader.ps1
+!/v2/
+!/v2/Build.ps1
+!/v2/src/
+!/v2/src/*.cs

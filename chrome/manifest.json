@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Reply Reader",
+  "version": "1.7.3",
+  "minimum_chrome_version": "111",
+  "description": "Read web articles, selected text, Gmail, Jira, Confluence, and Google Docs with word and sentence highlighting.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+5WsC1lqmuNM1C33A8EPz+JHLRskWdYnd95B50E6KqSR1cyLmnUVd3WsxNYiWWFhtO5n2CSE4hy9miMQVtZG9oOgFlX7pOVIrIZD8Ssmx+k3+1f9UUdVEkMZqXsARd+1ZHb8XvD6xI/ko1/B8UgsDxo7hTCsk3+yfJoUjWsaduey1Cu1wsoxfksMIm0L9tq2IGQe/Wj/HKcpIete/Z3yGrYlkUuemTqvrN1nbMYsClAYT5xMHhwfvn63EdcfrptnuJL7UsSXV2q8U4/y1qgYctyt9PhYSdDo6RG1d/ucZs3HTxzzEU6GsjaCxopkvtIu4Hkqovjro8L3Kwt3fLswiwIDAQAB",
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "alarms"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["routes.js", "selection.js", "paragraph-controls.js", "page-player.js"],
+      "css": ["highlight.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://docs.google.com/document/*"],
+      "js": ["routes.js", "google-docs.js", "selection.js", "paragraph-controls.js", "page-player.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://docs.google.com/document/*"],
+      "js": ["docs-canvas.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    }
+  ],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_title": "Read with Reply Reader"},
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {"default": "Alt+Shift+R"}
+    }
+  }
+}

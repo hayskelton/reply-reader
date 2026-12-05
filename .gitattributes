@@ -1,0 +1,10 @@
+# A version identifies the same extension bytes in a Windows checkout and a release archive.
+chrome/**/*.js text eol=lf
+chrome/**/*.css text eol=lf
+chrome/manifest.json text eol=lf
+
+# Keep the source archive focused on the supported preview and offline checks.
+/.github export-ignore
+/AGENTS.md export-ignore
+/v2 export-ignore
+/tests/Test-PublicSelection.cjs export-ignore
