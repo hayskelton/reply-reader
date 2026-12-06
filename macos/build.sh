@@ -25,5 +25,15 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 "$binary" --self-test
 artifact="$output/ReplyReader-$version-macos-$(uname -m).zip"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$artifact"
+package="$(mktemp -d)"
+trap 'rm -r "$package"' EXIT
+ditto "$app" "$package/Reply Reader.app"
+cp "$repo/macos/README.md" "$package/README.md"
+ditto -c -k --sequesterRsrc "$package" "$artifact"
+mkdir -p "$package/extracted"
+ditto -x -k "$artifact" "$package/extracted"
+unpacked="$package/extracted/Reply Reader.app"
+codesign --verify --strict "$unpacked"
+test -f "$package/extracted/README.md"
+"$unpacked/Contents/MacOS/ReplyReader" --self-test
 echo "$artifact"

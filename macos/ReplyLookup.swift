@@ -33,6 +33,7 @@ struct ReplyNode {
 enum ReplyLookup {
     static func latestCompleted(in window: ReplyNode, source: ChatSource) -> String? {
         let scopes = window.find { node in
+            guard ["AXGroup", "AXList", "AXScrollArea", "AXWebArea"].contains(node.role) else { return false }
             switch source {
             case .codex: return node.hasLabel("Conversation") || node.hasLabel("Chat messages")
             case .claude: return node.hasLabel("Chat messages")
@@ -41,6 +42,9 @@ enum ReplyLookup {
         guard scopes.count == 1, let scope = scopes.first else { return nil }
         let turns = scope.children.flatMap { $0.find(isTurn) }
         guard let latest = turns.last else { return nil }
+        guard latest.find({
+            $0.hasPrefix("you said") || $0.hasClass("group/user-message")
+        }).isEmpty else { return nil }
 
         let labelsAssistant = !latest.find {
             $0.hasPrefix("claude responded") || $0.hasLabel("Assistant") ||
@@ -73,7 +77,7 @@ enum ReplyLookup {
             node.hasPrefix("claude responded") || node.hasPrefix("you said") ||
             node.hasLabel("Assistant") || node.hasLabel("Codex responded") ||
             node.hasClass("group/message-actions") { return [] }
-        if node.children.isEmpty && ["AXStaticText", "AXLink", "AXHeading"].contains(node.role) {
+        if node.children.isEmpty && ["AXStaticText", "AXLink", "AXHeading", "AXParagraph"].contains(node.role) {
             let text = (node.value.isEmpty ? node.labels.first ?? "" : node.value)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty || text.lowercased().hasPrefix("https://") ||

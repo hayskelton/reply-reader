@@ -66,12 +66,13 @@ enum MacAccessibility {
         budget -= 1
         var list: CFArray?
         let keys = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
-                    "AXDOMClassList", "AXDOMIdentifier", "AXHidden", kAXChildrenAttribute]
+                    "AXDOMClassList", "AXDOMIdentifier", "AXHidden", kAXChildrenAttribute, kAXRoleDescriptionAttribute]
         let status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &list)
         guard status == .success, let values = list as? [Any], values.count == keys.count else {
             throw AccessibilityFailure.inaccessible
         }
-        let role = values[0] as? String ?? ""
+        let rawRole = values[0] as? String ?? ""
+        let role = (values[8] as? String)?.lowercased() == "article" ? "AXArticle" : rawRole
         let labels = [values[1] as? String, values[2] as? String, values[5] as? String].compactMap { $0 }
         let classes = values[4] as? [String] ?? (values[4] as? String ?? "").split(separator: " ").map(String.init)
         let hidden = values[6] as? Bool ?? false

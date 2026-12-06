@@ -14,6 +14,7 @@
 !/macos/*.swift
 !/macos/build.sh
 !/macos/Info.plist
+!/macos/README.md
 !/*.cs
 !/Build.ps1
 !/MakeIcon.py
