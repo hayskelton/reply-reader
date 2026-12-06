@@ -1,0 +1,54 @@
+name: Smoke test the Mac downloads
+
+on:
+  push:
+    branches: [test/macos-runtime]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    name: Run the Mac download (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            sha256: b527dd2909c1978b8dec6f648c31bd95dbd9b545b35fb1b0dc0c9273dd595d2b
+          - runner: macos-15-intel
+            arch: x86_64
+            sha256: d4e5b389875518b8b165f79e0cf48ce451b9ae680b86eb9d0a4d935452d68ba8
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ReplyReader-macos-${{ matrix.arch }}
+          run-id: 47646185309
+          github-token: ${{ github.token }}
+          path: downloaded
+      - name: Verify the exact download and launch the packaged app
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip="downloaded/ReplyReader-0.1.0-macos-${{ matrix.arch }}.zip"
+          echo "${{ matrix.sha256 }}  $zip" | shasum -a 256 -c
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir -p "$unpacked"
+          ditto -x -k "$zip" "$unpacked"
+          app="$unpacked/Reply Reader.app"
+          codesign --verify --strict "$app"
+          xcrun swiftc -swift-version 5 macos/tests/VerifyLaunch.swift -o "$RUNNER_TEMP/verify-launch"
+          open -n -g -a "$app"
+          "$RUNNER_TEMP/verify-launch"
+      - name: Exercise the native speech client with a local HTTP server
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -swift-version 5 macos/Speech.swift macos/tests/VerifySpeech.swift -o "$RUNNER_TEMP/verify-speech"
+          python3 macos/tests/verify_http.py "$RUNNER_TEMP/verify-speech"

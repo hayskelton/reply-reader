@@ -10,11 +10,16 @@
 !/.github/workflows/
 !/.github/workflows/reply-reader-cloud.yml
 !/.github/workflows/reply-reader-macos.yml
+!/.github/workflows/reply-reader-macos-smoke.yml
 !/macos/
 !/macos/*.swift
 !/macos/build.sh
 !/macos/Info.plist
 !/macos/README.md
+!/macos/tests/
+!/macos/tests/VerifyLaunch.swift
+!/macos/tests/VerifySpeech.swift
+!/macos/tests/verify_http.py
 !/*.cs
 !/Build.ps1
 !/MakeIcon.py
