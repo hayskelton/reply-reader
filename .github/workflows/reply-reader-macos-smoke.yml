@@ -74,4 +74,4 @@ jobs:
       - name: Check the official Claude app
         if: always()
         shell: bash
-        run: bash macos/tests/probe_vendor.sh Claude https://claude.ai/api/desktop/darwin/universal/dmg/latest/redirect com.anthropic.claudefordesktop Anthropic
+        run: bash macos/tests/probe_vendor.sh Claude https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip com.anthropic.claudefordesktop Anthropic

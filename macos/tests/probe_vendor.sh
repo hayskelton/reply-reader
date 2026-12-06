@@ -13,11 +13,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-curl --fail --silent --show-error --location --retry 2 --max-time 150 "$url" -o "$scratch/vendor.dmg"
-hdiutil attach -readonly -nobrowse -quiet -mountpoint "$mount" "$scratch/vendor.dmg"
+if [[ "$url" == *.zip ]]; then
+  curl --fail --silent --show-error --location --retry 2 --max-time 150 "$url" -o "$scratch/vendor.zip"
+  ditto -x -k "$scratch/vendor.zip" "$mount"
+else
+  curl --fail --silent --show-error --location --retry 2 --max-time 150 "$url" -o "$scratch/vendor.dmg"
+  hdiutil attach -readonly -nobrowse -quiet -mountpoint "$mount" "$scratch/vendor.dmg"
+fi
 candidates=("$mount"/*.app)
 if [[ ! -d "${candidates[0]}" ]]; then
-  echo "No app bundle found on the official disk image." >&2
+  echo "No app bundle found in the official download." >&2
   exit 1
 fi
 vendor="${candidates[0]}"
