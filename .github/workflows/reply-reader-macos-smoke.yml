@@ -60,3 +60,18 @@ jobs:
           xcrun swiftc -swift-version 5 macos/tests/VerifyRead.swift -o "$RUNNER_TEMP/verify-read"
           reader="$RUNNER_TEMP/unpacked/Reply Reader.app/Contents/MacOS/ReplyReader"
           python3 macos/tests/verify_read.py "$reader" "$RUNNER_TEMP/chat-fixture" "$RUNNER_TEMP/verify-read"
+  vendor:
+    name: Check signed-out desktop app accessibility
+    timeout-minutes: 8
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the accessibility probe
+        run: xcrun swiftc -swift-version 5 macos/tests/ProbeVendor.swift -o "$RUNNER_TEMP/probe-vendor"
+      - name: Check the official ChatGPT app
+        shell: bash
+        run: bash macos/tests/probe_vendor.sh ChatGPT https://persistent.oaistatic.com/codex-app-prod/Codex.dmg com.openai.codex OpenAI
+      - name: Check the official Claude app
+        if: always()
+        shell: bash
+        run: bash macos/tests/probe_vendor.sh Claude https://claude.ai/api/desktop/darwin/universal/dmg/latest/redirect com.anthropic.claudefordesktop Anthropic

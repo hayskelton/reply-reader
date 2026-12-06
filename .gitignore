@@ -23,6 +23,8 @@
 !/macos/tests/main.swift
 !/macos/tests/VerifyRead.swift
 !/macos/tests/verify_read.py
+!/macos/tests/ProbeVendor.swift
+!/macos/tests/probe_vendor.sh
 !/*.cs
 !/Build.ps1
 !/MakeIcon.py
