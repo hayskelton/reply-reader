@@ -9,6 +9,11 @@
 !/.github/README.md
 !/.github/workflows/
 !/.github/workflows/reply-reader-cloud.yml
+!/.github/workflows/reply-reader-macos.yml
+!/macos/
+!/macos/*.swift
+!/macos/build.sh
+!/macos/Info.plist
 !/*.cs
 !/Build.ps1
 !/MakeIcon.py
