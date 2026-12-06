@@ -34,7 +34,7 @@ internal sealed partial class ReplyReader
             (session, offset) => ui.Post(ignored => SeekChromeRead(session, offset), null),
             () => ui.Post(ignored => ChromeTargetChanged(), null),
             id => ui.Post(ignored => FailChromeToolbarRead(id), null),
-            (session, action, rate) => ui.Post(ignored => ControlChromeRead(session, action, rate), null));
+            (session, action, rate) => ui.Post(ignored => ControlChromeRead(session, action, rate), null), speech.Voice);
         PublishDesktopPlayerVisibility();
     }
 
@@ -278,7 +278,7 @@ internal sealed partial class ReplyReader
         double speed = ReaderPanel.PlaybackSpeed(rate);
         bool estimated;
         int? remaining = RemainingPlaybackSeconds(out estimated);
-        string state = activity == "Paused" ? "paused" : activity == "Reading with Marin" ? "reading" : "preparing";
+        string state = activity == "Paused" ? "paused" : activity == PlaybackTransport.ReadingActivity ? "reading" : "preparing";
         chromeBridge.Status(chromeRequest.Session, state, null, speed, remaining, estimated);
     }
 
@@ -302,7 +302,7 @@ internal sealed partial class ReplyReader
 
     private void RefreshChromeHighlight()
     {
-        if (followMode != FollowMode.Page || followAlong == null || activity != "Reading with Marin")
+        if (followMode != FollowMode.Page || followAlong == null || activity != PlaybackTransport.ReadingActivity)
         {
             PublishChromeCue(-1, -1, -1, -1);
             return;

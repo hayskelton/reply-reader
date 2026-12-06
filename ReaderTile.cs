@@ -282,7 +282,7 @@ internal sealed class ReaderTile : Form
         paceLabel.Text = ReaderPanel.PaceLabels[ReaderPanel.PaceIndex(rate)];
         bool idle = activity == "Ready to read" || activity == "Needs attention";
         bool preparingPlayback = activity == "Preparing playback";
-        string action = activity == "Reading with Marin" || preparingPlayback ? "Pause" : activity == "Paused" ? "Resume" : "Read";
+        string action = activity == PlaybackTransport.ReadingActivity || preparingPlayback ? "Pause" : activity == "Paused" ? "Resume" : "Read";
         readButton.AccessibleDescription = action + " the current passage (Ctrl+Shift+F9)";
         if (readButton.Text != action)
         {
@@ -378,7 +378,7 @@ internal sealed class ReaderTile : Form
             dotColor = statusColor = WarningInk;
         }
         else if (activity == "Paused") statusText = "Paused";
-        else if (activity == "Reading with Marin")
+        else if (activity == PlaybackTransport.ReadingActivity)
         {
             statusText = "Reading";
             dotColor = ReadyInk;
@@ -899,7 +899,7 @@ internal sealed class ReaderTile : Form
         tile.SetFollowMode(FollowMode.Page);
         tile.SetReadTarget(state == 1 ? "Google Docs" : "Gmail message", state == 3 ? ReadTargetState.Ready : ReadTargetState.Reading);
         tile.SetPreflight("Highlight ready · Voice buffered");
-        if (state == 0) tile.Sync(10, "Reading with Marin");
+        if (state == 0) tile.Sync(10, PlaybackTransport.ReadingActivity);
         else if (state == 1)
         {
             tile.Sync(10, "Paused");

@@ -75,7 +75,7 @@ internal sealed class ReaderPanel : Form
         }
     }
 
-    internal ReaderPanel(Icon appIcon, Action<int> setRate, Action stop)
+    internal ReaderPanel(Icon appIcon, Action<int> setRate, Action stop, string voice = OpenAiSpeech.DefaultVoice, bool usesRealtime = true)
     {
         Text = "Codex Reply Reader";
         Icon = appIcon;
@@ -97,8 +97,11 @@ internal sealed class ReaderPanel : Form
 
         Panel voiceCard = AddCard(117, 118);
         AddText(voiceCard, "Voice", 14, 8, 350, 23, 10, Paper, FontStyle.Bold);
-        AddText(voiceCard, "OpenAI · Marin", 14, 36, 377, 26, 12, Peach, FontStyle.Bold);
-        AddText(voiceCard, "AI-generated voice. The text you read goes to OpenAI and uses API billing.",
+        AddText(voiceCard, (usesRealtime ? "OpenAI · " : "Speech API · ") + char.ToUpperInvariant(voice[0]) + voice.Substring(1),
+            14, 36, 377, 26, 12, Peach, FontStyle.Bold);
+        AddText(voiceCard, usesRealtime
+            ? "AI-generated voice. The text you read goes to OpenAI and uses API billing."
+            : "AI-generated voice. The text you read goes to your configured speech provider.",
             14, 67, 377, 36, 9, Muted, FontStyle.Regular);
 
         Panel paceCard = AddCard(246, 141);

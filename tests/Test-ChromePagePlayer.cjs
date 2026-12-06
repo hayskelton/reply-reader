@@ -142,7 +142,7 @@ async function run({context,worker,pollWorker,selectNode,sameText,gmail,groups})
         assert.equal(read.text,chosen,'Clicking the player must preserve the chosen excerpt.');
         assert.equal(read.offset,0);
         const session = read.session;
-        const status = (state,speed,remainingSeconds)=>emit({type:'status',session,state,speed,remainingSeconds,voice:'marin'});
+        const status = (state,speed,remainingSeconds)=>emit({type:'status',session,state,speed,remainingSeconds,voice:'verse'});
         const control = async (locator,action,speed) => {
             const frame = await clickFrame(locator,'control',action);
             assert.equal(frame.session,session,'Every playback action belongs to the visible reading.');
@@ -161,7 +161,7 @@ async function run({context,worker,pollWorker,selectNode,sameText,gmail,groups})
         const followSwitch = button('Follow on page');
         assert.equal(await followSwitch.getAttribute('aria-pressed'),'true');
         await button('Voice').click();
-        await toolbar.getByText('Voice: Marin',{exact:true}).waitFor({state:'visible'});
+        await toolbar.getByText('Voice: Verse',{exact:true}).waitFor({state:'visible'});
         await page.keyboard.press('Escape');
         await button('Settings').click();
         const follow = toolbar.getByRole('checkbox',{name:'Follow on page'});

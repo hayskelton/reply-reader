@@ -24,7 +24,8 @@ internal static class DiagnosticsCheck
         string folder = Path.Combine(Path.GetTempPath(), "CodexReplyReaderDiagnostics-" + Guid.NewGuid().ToString("N"));
         try
         {
-            CheckRealtime();
+            CheckRealtime(folder);
+            CheckHttpSpeech(folder);
             CheckPassages();
             CheckChromePlaybackControls();
             CheckReadTarget();
@@ -62,7 +63,7 @@ internal static class DiagnosticsCheck
                 Check(tile.IsVertical && tile.Width * 2 < horizontal.Width && tile.Height > horizontal.Height);
                 Check(tile.Right == horizontal.Right);
             }
-            tile.Sync(Program.DefaultRate, "Reading with Marin");
+            tile.Sync(Program.DefaultRate, PlaybackTransport.ReadingActivity);
             var buttons = tile.Controls.OfType<System.Windows.Forms.Button>()
                 .Where(button => button.Text == "Pause" || button.Text == "Stop").ToArray();
             Check(buttons.Length == 2 && buttons.All(button => tile.ClientRectangle.Contains(button.Bounds)));
@@ -325,7 +326,7 @@ internal static class DiagnosticsCheck
         using (var tile = new ReaderTile(() => pause++, () => stop++, step => { }, step => { }, false))
         {
             tile.SetVertical(vertical);
-            tile.Sync(Program.DefaultRate, "Reading with Marin");
+            tile.Sync(Program.DefaultRate, PlaybackTransport.ReadingActivity);
             var buttons = tile.Controls.OfType<System.Windows.Forms.Button>().ToArray();
             var pauseButton = buttons.Single(button => button.Text == "Pause");
             var stopButton = buttons.Single(button => button.Text == "Stop");
@@ -475,14 +476,45 @@ internal static class DiagnosticsCheck
         Check(prose.Length < OpenAiSpeech.TargetPassageLength && OpenAiSpeech.Passages(prose).Count() == 1);
     }
 
-    private static void CheckRealtime()
+    private static void CheckRealtime(string folder)
     {
         var json = new System.Web.Script.Serialization.JavaScriptSerializer();
         string request = json.Serialize(OpenAiSpeech.RealtimeRequest(UnsafeMessage));
         Check(request.Contains("\"conversation\":\"none\"") && request.Contains("\"output_modalities\":[\"audio\"]") &&
             request.Contains("\"role\":\"assistant\"") && request.Contains("\"type\":\"output_text\"") && request.Contains("verbatim"));
-        string session = json.Serialize(OpenAiSpeech.RealtimeSession());
-        Check(session.Contains("\"voice\":\"marin\"") && session.Contains("\"rate\":24000") && session.Contains("\"effort\":\"minimal\""));
+        Directory.CreateDirectory(folder);
+        string settingsPath = Path.Combine(folder, "speech-fixture.env");
+        using (var speech = new OpenAiSpeech(settingsPath))
+        {
+            string session = json.Serialize(speech.RealtimeSession());
+            Check(speech.Model == "gpt-realtime-2.1-mini" && speech.RealtimeEndpoint.Query == "?model=gpt-realtime-2.1-mini");
+            Check(session.Contains("\"voice\":\"marin\"") && session.Contains("\"rate\":24000") && session.Contains("\"effort\":\"minimal\""));
+        }
+        try
+        {
+            File.WriteAllLines(settingsPath, new[] { "OPENAI_API_KEY=", "REPLY_READER_SPEECH_MODEL='gpt-realtime-1.5'", "REPLY_READER_SPEECH_VOICE= verse " });
+            using (var speech = new OpenAiSpeech(settingsPath))
+            {
+                Check(speech.Model == "gpt-realtime-1.5" && speech.Voice == "verse");
+                Check(speech.RealtimeEndpoint.Query == "?model=gpt-realtime-1.5");
+                string session = json.Serialize(speech.RealtimeSession());
+                Check(session.Contains("\"voice\":\"verse\"") && session.Contains("\"rate\":24000") && !session.Contains("\"reasoning\""));
+            }
+
+            File.WriteAllText(settingsPath, "REPLY_READER_SPEECH_MODEL=bad&model");
+            using (var speech = new OpenAiSpeech(settingsPath))
+            {
+                bool rejected = false;
+                try { speech.WarmRealtimeAsync(CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (OpenAiSpeechException error)
+                {
+                    rejected = error.Reason == SpeechError.InvalidSettings &&
+                        error.Message.Contains("REPLY_READER_SPEECH_MODEL") && !error.Message.Contains("bad&model");
+                }
+                Check(rejected);
+            }
+        }
+        finally { File.Delete(settingsPath); }
 
         const string created = "{\"type\":\"response.created\",\"response\":{\"id\":\"voice1\"}}";
         const string audio = "{\"type\":\"response.output_audio.delta\",\"response_id\":\"voice1\",\"delta\":\"AQI=\"}";
@@ -655,7 +687,7 @@ internal static class DiagnosticsCheck
             "PASS: lookup retry, HTTP errors, incomplete speech audio, audio-device failure, lookup and speech deadlines, cancellation, completion.",
             "PASS: synthetic reply, key, arbitrary provider code, error bodies, and exception messages absent from diagnostic files.",
             "PASS: screenshot index retains geometry and result without writing the expected word.",
-            "PASS: realtime framing, isolation, PCM ordering, errors and cancellation; HTTP fixtures also passed. No external request or credential file access.",
+            "PASS: Realtime settings and framing, configurable HTTP speech, authentication isolation, PCM, errors and cancellation. No external requests.",
             "PASS: Read holds on a changed chat title, window or conversation identity when the tile is visible.",
             "PASS: The opening audio matches the exact full reply and chat, and selected text bypasses it.",
             "PASS: Opening audio is cached by exact text (hit, miss, 2 minute attempt hold, LRU at 9 entries, 30 minute expiry, clear), so a focus flap cannot buy it twice.",
@@ -698,6 +730,80 @@ internal static class DiagnosticsCheck
     private static void Check(bool condition, [CallerLineNumber] int line = 0)
     {
         if (!condition) throw new CheckFailed(line);
+    }
+
+    private static void CheckHttpSpeech(string folder)
+    {
+        string path = Path.Combine(folder, "http-speech-fixture.env");
+        const string localhost = "http://127.0.0.1:8880/v1/audio/speech";
+        const string hosted = "https://speech.example.test/v1/audio/speech";
+        const string options = "OPENAI_API_KEY=sk-fixture-key\nREPLY_READER_SPEECH_MODEL=vendor/kokoro\nREPLY_READER_SPEECH_VOICE=af_heart\n";
+        try
+        {
+            File.WriteAllText(path, options + "REPLY_READER_SPEECH_URL=" + localhost);
+            var local = new ConfiguredSpeechFixture(localhost, null, "audio/pcm");
+            using (var speech = new OpenAiSpeech(path, local))
+            {
+                Check(!speech.UsesRealtime);
+                speech.WarmRealtimeAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Check(local.Requests == 0);
+                var audio = new List<byte>();
+                speech.StreamAsync("Fixture text.", bytes => audio.AddRange(bytes), CancellationToken.None).GetAwaiter().GetResult();
+                Check(local.Requests == 1 && audio.SequenceEqual(new byte[] { 1, 2 }));
+            }
+
+            File.WriteAllText(path, options + "REPLY_READER_SPEECH_URL=" + hosted + "\nREPLY_READER_SPEECH_API_KEY=hosted-fixture-token");
+            var remote = new ConfiguredSpeechFixture(hosted, "hosted-fixture-token", "application/json");
+            using (var speech = new OpenAiSpeech(path, remote))
+            {
+                bool rejected = false;
+                try { speech.StreamAsync("Fixture text.", bytes => { throw new InvalidOperationException(); }, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (OpenAiSpeechException error) { rejected = error.Reason == SpeechError.IncompleteAudio; }
+                Check(rejected && remote.Requests == 1);
+            }
+
+            File.WriteAllText(path, options + "REPLY_READER_SPEECH_URL=http://speech.example.test/v1/audio/speech");
+            using (var speech = new OpenAiSpeech(path))
+            {
+                bool rejected = false;
+                try { speech.WarmRealtimeAsync(CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (OpenAiSpeechException error)
+                {
+                    rejected = error.Reason == SpeechError.InvalidSettings && error.Message.Contains("REPLY_READER_SPEECH_URL");
+                }
+                Check(rejected);
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    private sealed class ConfiguredSpeechFixture : HttpMessageHandler
+    {
+        private readonly string url, key, mediaType;
+        internal int Requests { get; private set; }
+
+        internal ConfiguredSpeechFixture(string url, string key, string mediaType)
+        {
+            this.url = url;
+            this.key = key;
+            this.mediaType = mediaType;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Requests++;
+            Check(request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri == url);
+            Check(key == null ? request.Headers.Authorization == null :
+                request.Headers.Authorization != null && request.Headers.Authorization.Scheme == "Bearer" &&
+                request.Headers.Authorization.Parameter == key);
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var payload = json.Deserialize<Dictionary<string, string>>(await request.Content.ReadAsStringAsync().ConfigureAwait(false));
+            Check(payload["model"] == "vendor/kokoro" && payload["voice"] == "af_heart" &&
+                payload["input"] == "Fixture text." && payload["response_format"] == "pcm");
+            var audio = new ByteArrayContent(new byte[] { 1, 2 });
+            audio.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(mediaType);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = audio };
+        }
     }
 
     private sealed class CheckFailed : Exception

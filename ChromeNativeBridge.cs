@@ -60,6 +60,7 @@ internal sealed class ChromeNativeBridge : IDisposable
     private readonly Action<string, string, int> onControl;
     private readonly Action onToolbarChanged;
     private readonly Action<string> onToolbarReadFailed;
+    private readonly string voice;
     private readonly Stopwatch toolbarClock = Stopwatch.StartNew();
     private const long PresenceLifetime = 12000, RequestLifetime = 8000;
     private readonly List<Presence> presences = new List<Presence>();
@@ -70,7 +71,7 @@ internal sealed class ChromeNativeBridge : IDisposable
 
     internal ChromeNativeBridge(Action<ChromeReadRequest> onRead, Action<string> onCancel, Action<string, int> onSeek = null,
         Action onToolbarChanged = null, Action<string> onToolbarReadFailed = null,
-        Action<string, string, int> onControl = null)
+        Action<string, string, int> onControl = null, string voice = OpenAiSpeech.DefaultVoice)
     {
         this.onRead = onRead;
         this.onCancel = onCancel;
@@ -78,6 +79,7 @@ internal sealed class ChromeNativeBridge : IDisposable
         this.onControl = onControl;
         this.onToolbarChanged = onToolbarChanged;
         this.onToolbarReadFailed = onToolbarReadFailed;
+        this.voice = voice;
         Task.Run((Action)Listen);
     }
 
@@ -323,7 +325,7 @@ internal sealed class ChromeNativeBridge : IDisposable
             Connection target;
             if (session == null || !sessions.TryGetValue(session, out target)) return;
             target.Queue(new { type = "status", session, state, message, speed, remainingSeconds, remainingEstimated,
-                voice = OpenAiSpeech.Voice, desktopPlayerVisible }, controlMessage: state == "error", statusMessage: state != "error");
+                voice, desktopPlayerVisible }, controlMessage: state == "error", statusMessage: state != "error");
         }
     }
 

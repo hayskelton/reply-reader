@@ -300,6 +300,7 @@ internal static class SpeechLookahead
 
 internal sealed class PlaybackTransport : IDisposable
 {
+    internal const string ReadingActivity = "Reading";
     private delegate Task<int> ReadPcm(byte[] buffer, int offset, int count, CancellationToken token);
     private const int ChunkSize = SpeechAudio.BytesPerSecond / 10;
     private readonly Action<string, bool> activity;
@@ -437,7 +438,7 @@ internal sealed class PlaybackTransport : IDisposable
                 {
                     output.Resume();
                     paused = false;
-                    activity("Reading with Marin", true);
+                    activity(PlaybackTransport.ReadingActivity, true);
                 }
             }
             else
@@ -534,7 +535,7 @@ internal sealed class PlaybackTransport : IDisposable
             output.Write(bytes, filled);
             if (starting)
             {
-                activity("Reading with Marin", true);
+                activity(PlaybackTransport.ReadingActivity, true);
                 if (firstSound != null) ObserveFirstSound(output, token);
             }
             filled = 0;

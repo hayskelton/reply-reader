@@ -105,7 +105,7 @@ internal static class CloudNativeControls
             Action<string> cancel = session => Events.Add("cancel:" + session);
             Action<string, string, int> control = (session, action, rate) => Events.Add(session + ":" + action + ":" + rate);
             using (var bridge = (IDisposable)type.GetConstructors(Instance).Single().Invoke(
-                new object[] { new Action<object>(OnRead), cancel, null, null, null, control }))
+                new object[] { new Action<object>(OnRead), cancel, null, null, null, control, "verse" }))
             {
                 // Establish that the test resident is listening before asking a native host to connect.
                 string pipe = (string)type.GetField("PipeName", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
@@ -144,7 +144,7 @@ internal static class CloudNativeControls
                     type.GetMethod("Status", Instance).Invoke(bridge, new object[] { "two", "paused", null, 2.5, 17, true });
                     var status = Receive(second);
                     Check((string)status["type"] == "status" && (string)status["session"] == "two" &&
-                        (string)status["state"] == "paused" && (string)status["voice"] == "marin" &&
+                        (string)status["state"] == "paused" && (string)status["voice"] == "verse" &&
                         Convert.ToDouble(status["speed"]) == 2.5 && (int)status["remainingSeconds"] == 17 &&
                         (bool)status["remainingEstimated"] && (bool)status["desktopPlayerVisible"], "Playback status did not round-trip");
                     setVisible.Invoke(bridge, new object[] { false });

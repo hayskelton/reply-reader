@@ -178,7 +178,7 @@
   const forward = button(secondary, 'Forward 10 seconds', '10', () => control('skipForward'));
   back.firstChild.className = 'skip back';
   forward.firstChild.className = 'skip forward';
-  const voiceButton = button(secondary, 'Voice', 'M', () => togglePanel('voice'));
+  const voiceButton = button(secondary, 'Voice', '', () => togglePanel('voice'));
   voiceButton.setAttribute('aria-controls', 'settings');
   voiceButton.firstChild.className = 'voice-badge';
   const pace = button(secondary, 'Reading speed', '×', () => togglePanel('speeds'));
@@ -305,12 +305,13 @@
     mark.setAttribute('aria-label', bookmark === null ? 'Bookmark position' : 'Go to bookmark');
     mark.classList.toggle('saved', bookmark !== null);
     back.hidden = forward.hidden = pace.hidden = !active;
-    voiceButton.hidden = !active || voice !== 'marin';
+    voiceButton.hidden = !active || !voice;
+    voiceButton.firstChild.textContent = voice.charAt(0).toUpperCase();
     stop.hidden = !session;
     pace.firstChild.textContent = speed === null ? '×' : speed + '×';
     rateButtons.forEach((option, index) => option.setAttribute('aria-checked', String(speeds[index] === speed)));
     clearMark.hidden = bookmark === null;
-    voiceInfo.textContent = voice === 'marin' ? 'Voice: Marin' : '';
+    voiceInfo.textContent = voice ? 'Voice: ' + voice.charAt(0).toUpperCase() + voice.slice(1) : '';
     voiceInfo.hidden = !voiceInfo.textContent;
     paintTime();
   }
@@ -342,7 +343,8 @@
     }
     if (session && speeds.includes(change.speed)) speed = change.speed;
     if (session && typeof change.renderedOnly === 'boolean') renderedOnly = change.renderedOnly;
-    if (session && change.voice === 'marin') voice = change.voice;
+    if (session && typeof change.voice === 'string' && /^[a-z0-9][a-z0-9_.:-]{0,127}$/i.test(change.voice))
+      voice = change.voice;
     if (session && Number.isFinite(change.remainingSeconds) && change.remainingSeconds >= 0) {
       remaining = change.remainingSeconds;
       estimated = Boolean(change.remainingEstimated);
