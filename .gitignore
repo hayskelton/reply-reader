@@ -20,6 +20,9 @@
 !/macos/tests/VerifyLaunch.swift
 !/macos/tests/VerifySpeech.swift
 !/macos/tests/verify_http.py
+!/macos/tests/main.swift
+!/macos/tests/VerifyRead.swift
+!/macos/tests/verify_read.py
 !/*.cs
 !/Build.ps1
 !/MakeIcon.py

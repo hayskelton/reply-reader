@@ -52,3 +52,11 @@ jobs:
           set -euo pipefail
           xcrun swiftc -swift-version 5 macos/Speech.swift macos/tests/VerifySpeech.swift -o "$RUNNER_TEMP/verify-speech"
           python3 macos/tests/verify_http.py "$RUNNER_TEMP/verify-speech"
+      - name: Press Read against native synthetic chat apps
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -swift-version 5 macos/tests/main.swift -o "$RUNNER_TEMP/chat-fixture"
+          xcrun swiftc -swift-version 5 macos/tests/VerifyRead.swift -o "$RUNNER_TEMP/verify-read"
+          reader="$RUNNER_TEMP/unpacked/Reply Reader.app/Contents/MacOS/ReplyReader"
+          python3 macos/tests/verify_read.py "$reader" "$RUNNER_TEMP/chat-fixture" "$RUNNER_TEMP/verify-read"
