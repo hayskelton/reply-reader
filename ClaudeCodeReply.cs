@@ -6,27 +6,45 @@ using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Automation.Text;
 
+internal enum ClaudePane { None, ProjectChat, SideThread, Choose }
+
 internal static class ClaudeCodeReply
 {
     private const string Transcript = "Chat messages";
+    private const string ThreadTranscript = "Thread messages";
     private static readonly TreeWalker Tree = TreeWalker.RawViewWalker;
 
-    internal static ChatTarget CaptureTarget(IntPtr window)
+    internal static ChatTarget CaptureTarget(IntPtr window, ClaudePane requested)
     {
         var document = OpenDocument(window);
-        var feed = CurrentFeed(document);
-        if (feed == null) return null;
+        SelectionItemPattern codeTab;
+        var panes = VisiblePanes(document, out codeTab);
+        if (panes.Count == 0 || !Native.CanReadWindow(window)) return null;
+        var pane = SelectPane(document, panes, requested,
+            requested == ClaudePane.None && panes.Count > 1 ? AutomationElement.FocusedElement : null);
+        if (pane == ClaudePane.Choose)
+        {
+            if (panes.Count != 2) return null;
+            var mainId = panes[ClaudePane.ProjectChat].GetRuntimeId();
+            var threadId = panes[ClaudePane.SideThread].GetRuntimeId();
+            if (mainId == null || threadId == null) return null;
+            return new ChatTarget(window, "Claude Code", mainId.Concat(threadId).ToArray(), isClaudeCode: true, pane: pane);
+        }
+        AutomationElement feed;
+        if (!panes.TryGetValue(pane, out feed)) return null;
         var latest = LatestMessage(feed);
         int[] feedId = feed.GetRuntimeId();
-        if (feedId == null || feedId.Length == 0 || !Native.CanReadWindow(window)) return null;
+        if (feedId == null || feedId.Length == 0) return null;
         int[] messageId = latest == null ? null : latest.GetRuntimeId();
         var identity = messageId == null ? feedId : feedId.Concat(messageId).ToArray();
-        return new ChatTarget(window, "Claude Code", identity, isClaudeCode: true);
+        string title = pane == ClaudePane.SideThread ? "Side thread" :
+            panes.Count == 2 ? "Project chat" : "Claude Code";
+        return new ChatTarget(window, title, identity, isClaudeCode: true, pane: pane);
     }
 
-    internal static ReplyLookupResult FindReply(IntPtr window, CancellationToken cancellation)
+    internal static ReplyLookupResult FindReply(IntPtr window, CancellationToken cancellation, ClaudePane pane)
     {
-        return ReadDocument(OpenDocument(window), cancellation, window);
+        return ReadPane(OpenDocument(window), cancellation, window, pane);
     }
 
     private static AutomationElement OpenDocument(IntPtr window)
@@ -34,10 +52,12 @@ internal static class ClaudeCodeReply
         return Native.CanReadWindow(window) ? FindCodeDocument(AutomationElement.FromHandle(window)) : null;
     }
 
-    internal static AutomationElement FindCaptureScope(IntPtr window, out AutomationElement document)
+    internal static AutomationElement FindCaptureScope(IntPtr window, ClaudePane pane, out AutomationElement document)
     {
         document = OpenDocument(window);
-        return CurrentFeed(document);
+        SelectionItemPattern codeTab;
+        AutomationElement feed;
+        return VisiblePanes(document, out codeTab).TryGetValue(pane, out feed) ? feed : null;
     }
 
     internal static AutomationElement FindCodeDocument(AutomationElement root)
@@ -48,7 +68,8 @@ internal static class ClaudeCodeReply
         AutomationElement code = null;
         foreach (AutomationElement document in documents)
         {
-            if (CurrentFeed(document) == null) continue;
+            SelectionItemPattern codeTab;
+            if (VisiblePanes(document, out codeTab).Count == 0) continue;
             if (code != null) return null;
             code = document;
         }
@@ -58,30 +79,64 @@ internal static class ClaudeCodeReply
     internal static ReplyLookupResult ReadDocument(AutomationElement document, CancellationToken cancellation,
         IntPtr window)
     {
+        return ReadPane(document, cancellation, window, ClaudePane.None);
+    }
+
+    internal static ReplyLookupResult ReadPane(AutomationElement document, CancellationToken cancellation,
+        IntPtr window, ClaudePane requested)
+    {
         cancellation.ThrowIfCancellationRequested();
         SelectionItemPattern codeTab;
-        var feed = CurrentFeed(document, out codeTab);
-        if (feed == null) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
-        var latest = LatestMessage(feed);
-        if (latest == null)
-            return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
-        var row = Tree.GetFirstChild(latest);
-        var projectReply = IsProjectMessageRow(row) ? ProjectAssistantRow(row) : null;
-        var author = AssistantAuthor(projectReply ?? row);
-        if (author == null || (projectReply != null && !IsNumberedMessage(latest)))
+        var panes = VisiblePanes(document, out codeTab);
+        var pane = SelectPane(document, panes, requested, null);
+        if (pane == ClaudePane.Choose)
+            return new ReplyLookupResult(null, failure: ReadReason.ChooseClaudePane);
+        AutomationElement feed;
+        if (!panes.TryGetValue(pane, out feed))
             return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
 
+        var messages = MessagesNewestFirst(feed).ToArray();
+        if (messages.Length == 0) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
         object pattern;
         if (!document.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
             return new ReplyLookupResult(null, failure: ReadReason.AccessibilityUnavailable);
         var text = (TextPattern)pattern;
+        var scrollScope = panes.Count == 2 ? PaneBoundary(document, feed,
+            panes[pane == ClaudePane.ProjectChat ? ClaudePane.SideThread : ClaudePane.ProjectChat]) : document;
 
-        if (projectReply != null)
-            return ReadCompletedRow(window, document, feed, codeTab, text, Tree.GetNextSibling(author),
+        var current = ReadMessage(window, document, feed, codeTab, text, messages[0], scrollScope, cancellation);
+        if (current.Failure != ReadReason.NoCompletedReply) return current;
+        // Older replies may only use actions attached to that exact Projects message.
+        foreach (var message in messages.Skip(1))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!IsProjectMessageRow(Tree.GetFirstChild(message))) continue;
+            var earlier = ReadMessage(window, document, feed, codeTab, text, message, scrollScope, cancellation);
+            if (string.IsNullOrWhiteSpace(earlier.Text)) continue;
+            earlier.EarlierReply = true;
+            return earlier;
+        }
+        return current;
+    }
+
+    private static ReplyLookupResult ReadMessage(IntPtr window, AutomationElement document, AutomationElement feed,
+        SelectionItemPattern codeTab, TextPattern text, AutomationElement message, AutomationElement scrollScope,
+        CancellationToken cancellation)
+    {
+        var row = Tree.GetFirstChild(message);
+        if (IsProjectMessageRow(row))
+        {
+            var projectAuthor = AssistantAuthor(ProjectAssistantRow(row));
+            if (projectAuthor == null || !IsNumberedMessage(message))
+                return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
+            return ReadCompletedRow(window, document, feed, codeTab, text, Tree.GetNextSibling(projectAuthor),
                 null, null, cancellation, projectWrapper: row);
+        }
+        var author = AssistantAuthor(row);
+        if (author == null) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
 
         AutomationElement footer;
-        var detachedRow = DetachedReplyRow(latest, out footer);
+        var detachedRow = DetachedReplyRow(message, out footer);
         if (detachedRow != null)
         {
             // Claude can put the latest turn's prose in the next sibling and its actions
@@ -90,8 +145,8 @@ internal static class ClaudeCodeReply
                 footer, null, cancellation);
         }
 
-        bool aboveBottom = HasOwnControl(document, ReplyButton("Scroll to bottom"));
-        footer = FinalFooterAfter(latest);
+        bool aboveBottom = HasOwnControl(scrollScope, ReplyButton("Scroll to bottom"));
+        footer = FinalFooterAfter(message);
         if (aboveBottom && footer == null)
             return new ReplyLookupResult(null, failure: ReadReason.ReplyNotVerified);
 
@@ -180,34 +235,89 @@ internal static class ClaudeCodeReply
         return new ReplyLookupResult(reply, page: page, sections: sections);
     }
 
-    private static AutomationElement CurrentFeed(AutomationElement document)
+    private static Dictionary<ClaudePane, AutomationElement> VisiblePanes(AutomationElement document,
+        out SelectionItemPattern codeTab)
     {
-        SelectionItemPattern codeTab;
-        return CurrentFeed(document, out codeTab);
-    }
-
-    private static AutomationElement CurrentFeed(AutomationElement document, out SelectionItemPattern codeTab)
-    {
+        var panes = new Dictionary<ClaudePane, AutomationElement>();
         codeTab = null;
-        if (document == null) return null;
+        if (document == null) return panes;
         var code = document.FindAll(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
             new PropertyCondition(AutomationElement.NameProperty, "Code"),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
         object selection;
         if (code.Count != 1 || ActiveReply.HasDocumentParent(code[0], document) ||
-            !code[0].TryGetCurrentPattern(SelectionItemPattern.Pattern, out selection)) return null;
+            !code[0].TryGetCurrentPattern(SelectionItemPattern.Pattern, out selection)) return panes;
         codeTab = (SelectionItemPattern)selection;
-        if (!codeTab.Current.IsSelected) return null;
+        if (!codeTab.Current.IsSelected) return panes;
 
         var feeds = document.FindAll(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.LocalizedControlTypeProperty, "feed"),
-            new PropertyCondition(AutomationElement.NameProperty, Transcript),
+            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, Transcript),
+                new PropertyCondition(AutomationElement.NameProperty, ThreadTranscript)),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
-        return feeds.Count == 1 && !ActiveReply.HasDocumentParent(feeds[0], document) ? feeds[0] : null;
+        foreach (AutomationElement feed in feeds)
+        {
+            if (ActiveReply.HasDocumentParent(feed, document)) continue;
+            var pane = feed.Current.Name == Transcript ? ClaudePane.ProjectChat : ClaudePane.SideThread;
+            if (panes.ContainsKey(pane))
+            {
+                panes.Clear();
+                break;
+            }
+            panes.Add(pane, feed);
+        }
+        return panes;
+    }
+
+    private static ClaudePane SelectPane(AutomationElement document, Dictionary<ClaudePane, AutomationElement> panes,
+        ClaudePane requested, AutomationElement focused)
+    {
+        if (requested != ClaudePane.None) return requested;
+        if (panes.Count == 0) return ClaudePane.None;
+        if (panes.Count == 1) return panes.Keys.First();
+        return PaneForFocus(document, panes, focused);
+    }
+
+    internal static ClaudePane PaneForFocus(AutomationElement document, AutomationElement focused)
+    {
+        SelectionItemPattern codeTab;
+        return SelectPane(document, VisiblePanes(document, out codeTab), ClaudePane.None, focused);
+    }
+
+    private static ClaudePane PaneForFocus(AutomationElement document, Dictionary<ClaudePane, AutomationElement> panes,
+        AutomationElement focused)
+    {
+        var main = panes[ClaudePane.ProjectChat];
+        var thread = panes[ClaudePane.SideThread];
+        var mainBoundary = PaneBoundary(document, main, thread);
+        var threadBoundary = PaneBoundary(document, thread, main);
+        for (var node = focused; node != null && !node.Equals(document); node = Tree.GetParent(node))
+        {
+            if (node.Equals(mainBoundary)) return ClaudePane.ProjectChat;
+            if (node.Equals(threadBoundary)) return ClaudePane.SideThread;
+        }
+        return ClaudePane.Choose;
+    }
+
+    private static AutomationElement PaneBoundary(AutomationElement document, AutomationElement feed,
+        AutomationElement otherFeed)
+    {
+        var shared = new HashSet<AutomationElement>();
+        for (var node = otherFeed; node != null && !node.Equals(document); node = Tree.GetParent(node))
+            shared.Add(node);
+        var boundary = feed;
+        for (var node = Tree.GetParent(feed); node != null && !node.Equals(document) && !shared.Contains(node);
+            node = Tree.GetParent(node)) boundary = node;
+        return boundary;
     }
 
     private static AutomationElement LatestMessage(AutomationElement feed)
+    {
+        return MessagesNewestFirst(feed).FirstOrDefault();
+    }
+
+    private static IEnumerable<AutomationElement> MessagesNewestFirst(AutomationElement feed)
     {
         var messages = feed.FindAll(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.LocalizedControlTypeProperty, "article"));
@@ -215,9 +325,8 @@ internal static class ClaudeCodeReply
         {
             var message = messages[index];
             if (!ActiveReply.HasDocumentParent(message, feed) &&
-                (IsNumberedMessage(message) || IsProjectMessageRow(Tree.GetFirstChild(message)))) return message;
+                (IsNumberedMessage(message) || IsProjectMessageRow(Tree.GetFirstChild(message)))) yield return message;
         }
-        return null;
     }
 
     private static bool IsNumberedMessage(AutomationElement article)

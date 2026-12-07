@@ -11,7 +11,7 @@ internal enum ReadReason
     None, PreviousLookupRunning, NoReadWindow, AppServerMissing, ChatTitleUnavailable,
     ChatNotUnique, NoCompletedReply, ReplyNotVerified, NoReadableText, AccessibilityUnavailable,
     TargetChanged, UserStopped, Superseded, ReaderClosed, OperationCancelled, DeadlineExceeded,
-    LookupError, SpeechError, PlaybackError
+    LookupError, SpeechError, PlaybackError, ChooseClaudePane
 }
 
 // A read can stream speech and play audio at the same time. Stage tracks what
@@ -83,11 +83,12 @@ internal sealed class ReadRun
         ReadTiming.LogEvent(folder, milestone, "read_id=" + id);
     }
 
-    internal Task StartAttemptScreenshot(IntPtr window, DateTimeOffset until, bool claudeCode = false)
+    internal Task StartAttemptScreenshot(IntPtr window, DateTimeOffset until, bool claudeCode = false,
+        ClaudePane requestedPane = ClaudePane.None, ChatTarget expectedTarget = null)
     {
         if (DateTimeOffset.UtcNow >= until) return Task.CompletedTask;
         var pressed = DateTimeOffset.Now;
-        return Task.Run(() => PageSamples.CaptureAttempt(folder, id, window, pressed, until, claudeCode));
+        return Task.Run(() => PageSamples.CaptureAttempt(folder, id, window, pressed, until, claudeCode, requestedPane, expectedTarget));
     }
 
     internal void FirstAudio()

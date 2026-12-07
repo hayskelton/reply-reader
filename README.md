@@ -11,6 +11,10 @@ Reply Reader is a small Windows player that reads replies from Codex and the **C
 3. Open `Codex Reply Reader.exe`. Bring a completed reply with sample text into view in Codex for Windows or the **Code** tab in Claude Desktop. Press **Read** on the tile or **Ctrl+Shift+F9**. Try a sentence such as “The blue notebook is on the desk.” In Codex, select text first to read just that passage.
 4. Press **Pause** or **Ctrl+Shift+F9** to pause or resume. Press **Stop** or **Ctrl+Shift+F10** to end the read. Use the tray icon menu to change reading speed or exit Reply Reader.
 
+## Read a Claude Project
+
+Focus the project chat or its open side thread, then press **Read** or **Ctrl+Shift+F9**. If the active pane is unclear, choose **Project chat** or **Side thread** on the player. It reads the latest completed reply in that pane. If Claude is working on a newer turn, the player labels the available answer **Earlier reply**.
+
 ## What is sent and stored
 
 - **Text and audio.** When you start a read, the Windows app sends the passage to your configured speech provider and plays the AI-generated audio it receives. The default is OpenAI Realtime with [separate API billing](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform). The optional **Buffer opening audio before Read** setting starts off. Enabling it can send the start of a reply to your provider before you press **Read** and may incur charges with a hosted service.

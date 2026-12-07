@@ -723,7 +723,7 @@ internal sealed partial class ReplyReader : ApplicationContext
             tile = new ReaderTile(() => ReadOrToggle("tile"), () => StopVia("tile"), step => MoveSection(step, "tile"), AdjustRate,
                 changeFollowMode: SetFollowMode, progress: ReadProgress, readOther: ReadOtherChat,
                 skipSeconds: SkipDesktopSeconds, remainingTime: DesktopRemainingTime, bookmark: UseDesktopBookmark,
-                bookmarkLabel: DesktopBookmarkLabel, clearBookmark: ClearDesktopBookmark)
+                bookmarkLabel: DesktopBookmarkLabel, clearBookmark: ClearDesktopBookmark, pickPane: ReadClaudePane)
             {
                 Icon = trayMark
             };
@@ -834,6 +834,7 @@ internal sealed partial class ReplyReader : ApplicationContext
             ChatTarget playing = displayedTarget;
             bool other = !closing && activity == "Paused" && current != null && playing != null &&
                 current.Window == Native.GetForegroundWindow() &&
+                current.Pane != ClaudePane.Choose &&
                 (current.Window != playing.Window || !string.Equals(current.Title, playing.Title, StringComparison.Ordinal));
             SetSwitchOffer(other ? current : null, current == null ? "no_chat" : "same_chat");
         }
@@ -980,6 +981,11 @@ internal sealed partial class ReplyReader : ApplicationContext
             if (target == null)
             {
                 SetReadTarget(null, ReadTargetState.NoChat);
+                return;
+            }
+            if (target.Pane == ClaudePane.Choose)
+            {
+                SetReadTarget(target, ReadTargetState.ChooseClaudePane);
                 return;
             }
             if (voicePreviewRequest != null && Native.GetForegroundWindow() != target.Window)
@@ -1138,10 +1144,11 @@ internal sealed partial class ReplyReader : ApplicationContext
         }
     }
 
-    private static ChatTarget CaptureCurrentTarget(out IntPtr window, bool allowExposed = false)
+    private static ChatTarget CaptureCurrentTarget(out IntPtr window, bool allowExposed = false,
+        ClaudePane requestedPane = ClaudePane.None)
     {
         window = Native.FindReadWindow(Native.GetForegroundWindow(), allowExposed);
-        return ChatTarget.Capture(window);
+        return ChatTarget.Capture(window, requestedPane);
     }
 
     private static ReadTargetState TargetError(ReplyLookupResult result)
@@ -1677,6 +1684,11 @@ internal sealed partial class ReplyReader : ApplicationContext
         if (!TryReadChromeFromToolbar(control)) Read(control);
     }
 
+    private void ReadClaudePane(ClaudePane pane)
+    {
+        if (!reading && targetState == ReadTargetState.ChooseClaudePane) Read("pane", pane);
+    }
+
     private bool ToggleExistingPlayback(string control)
     {
         var run = activeRun;
@@ -1698,7 +1710,7 @@ internal sealed partial class ReplyReader : ApplicationContext
         return true;
     }
 
-    private async void Read(string trigger)
+    private async void Read(string trigger, ClaudePane requestedPane = ClaudePane.None)
     {
         bool tileVisible = tile != null && tile.Visible;
         var run = new ReadRun(SettingsFolder);
@@ -1724,11 +1736,16 @@ internal sealed partial class ReplyReader : ApplicationContext
             return;
         }
         bool claudeDesktop = Native.IsClaudeDesktopWindow(window);
+        if (requestedPane != ClaudePane.None && (!claudeDesktop || displayedTarget == null || displayedTarget.Window != window))
+        {
+            run.Finish(ReadOutcome.Cancelled, ReadReason.TargetChanged);
+            RefreshReadTarget();
+            return;
+        }
         bool captureClaude = claudeDesktop && claudeScreenshotsEnabled;
         run.Set("app", window == IntPtr.Zero ? null : claudeDesktop ? "claude" : "codex");
         run.Set("chat_in_front", window != IntPtr.Zero && window == foreground);
-        Task screenshot = claudeDesktop && !captureClaude ? Task.CompletedTask :
-            run.StartAttemptScreenshot(window, captureClaude ? DateTimeOffset.MaxValue : automaticSamplingUntil, captureClaude);
+        Task screenshot = claudeDesktop ? Task.CompletedTask : run.StartAttemptScreenshot(window, automaticSamplingUntil);
         if (pendingLookup != null && !pendingLookup.IsCompleted)
         {
             run.Finish(ReadOutcome.Failed, ReadReason.PreviousLookupRunning);
@@ -1747,9 +1764,9 @@ internal sealed partial class ReplyReader : ApplicationContext
             run.Event("Reading visible Codex window");
 
         // Right after a read ends, the tile's chat is left over from that read, so the open chat wins.
-        bool trustDisplay = tileVisible && !targetStale;
+        bool trustDisplay = tileVisible && !targetStale && !claudeDesktop;
         run.Set("target_stale", targetStale);
-        ChatTarget shown = targetStale ? null : displayedTarget;
+        ChatTarget shown = targetStale && requestedPane == ClaudePane.None ? null : displayedTarget;
         CancelTargetPreview();
         StopRead(ReadReason.Superseded);
         activeRun = run;
@@ -1763,14 +1780,23 @@ internal sealed partial class ReplyReader : ApplicationContext
             lookupRequest = deadline;
             Task<ReplyLookupResult> lookup = Task.Run(async () => {
                 IntPtr currentWindow;
-                var current = CaptureCurrentTarget(out currentWindow, allowExposed: !tileVisible);
+                if (requestedPane != ClaudePane.None && !ChatTarget.Same(shown, ChatTarget.Capture(window, ClaudePane.Choose)))
+                    return new ReplyLookupResult(null, failure: ReadReason.TargetChanged);
+                var current = CaptureCurrentTarget(out currentWindow, allowExposed: !tileVisible, requestedPane: requestedPane);
                 if (currentWindow != window || !ChatTarget.MatchesDisplay(shown, current, trustDisplay))
                     return new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: current);
+                if (current != null && current.Pane == ClaudePane.Choose)
+                    return new ReplyLookupResult(null, failure: ReadReason.ChooseClaudePane, target: current);
+                if (requestedPane != ClaudePane.None && current == null)
+                    return new ReplyLookupResult(null, failure: ReadReason.TargetChanged);
 
                 // Give the click-time crop first use of the view. A slow capture must not hold up Read.
-                if (!screenshot.IsCompleted)
-                    await Task.WhenAny(screenshot, Task.Delay(350)).ConfigureAwait(false);
-                var verified = await VerifyReply(window, current, deadline.Token, allowExposed: !tileVisible).ConfigureAwait(false);
+                var capture = captureClaude && current != null ?
+                    run.StartAttemptScreenshot(window, DateTimeOffset.MaxValue, true, requestedPane, current) : screenshot;
+                if (!capture.IsCompleted)
+                    await Task.WhenAny(capture, Task.Delay(350)).ConfigureAwait(false);
+                var verified = await VerifyReply(window, current, deadline.Token, allowExposed: !tileVisible,
+                    requestedPane: requestedPane).ConfigureAwait(false);
                 if (!claudeDesktop && tileVisible && current == null && !verified.Selected && verified.Failure != ReadReason.TargetChanged)
                     return new ReplyLookupResult(null, failure: ReadReason.ChatTitleUnavailable);
                 return verified;
@@ -1821,13 +1847,20 @@ internal sealed partial class ReplyReader : ApplicationContext
                 return;
             }
         }
+        if (result.Failure == ReadReason.ChooseClaudePane)
+        {
+            StopRead(ReadReason.ChooseClaudePane);
+            SetReadTarget(result.Target, ReadTargetState.ChooseClaudePane);
+            ShowTile();
+            return;
+        }
         if (string.IsNullOrWhiteSpace(result.Text))
         {
             SetReadTarget(result.Target, TargetError(result));
             nextTargetCheck = followClock.ElapsedMilliseconds + 3000;
             FailRead(run, ReadOutcome.Failed, result.Failure,
                 result.Failure == ReadReason.NoReadableText ? "There is no prose to read here." :
-                    claudeDesktop ? "Open a Claude Code session and scroll to its latest completed reply." :
+                    claudeDesktop ? (result.Target == null ? "Open a Claude Code conversation." : "No completed reply in this pane yet.") :
                     "Could not confirm the latest reply. Highlight it and press Read.");
             return;
         }
@@ -1867,18 +1900,18 @@ internal sealed partial class ReplyReader : ApplicationContext
     }
 
     private async Task<ReplyLookupResult> VerifyReply(IntPtr window, ChatTarget target, CancellationToken cancellation,
-        bool allowExposed = false)
+        bool allowExposed = false, ClaudePane requestedPane = ClaudePane.None)
     {
         await replyLookupGate.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
             IntPtr currentWindow;
-            var before = CaptureCurrentTarget(out currentWindow, allowExposed);
+            var before = CaptureCurrentTarget(out currentWindow, allowExposed, requestedPane);
             if (currentWindow != window || !ChatTarget.Same(target, before))
                 return new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: before);
 
-            var result = FindWithRetry(() => FindReply(window, cancellation), () => Native.CanReadWindow(window), cancellation);
-            var after = CaptureCurrentTarget(out currentWindow, allowExposed);
+            var result = FindWithRetry(() => FindReply(window, cancellation, target), () => Native.CanReadWindow(window), cancellation);
+            var after = CaptureCurrentTarget(out currentWindow, allowExposed, requestedPane);
             if (result == null || currentWindow != window || !ChatTarget.Same(target, after))
                 return new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: after);
             return new ReplyLookupResult(result.Text, result.Selected, result.Page, result.Failure, target, result.Sections)
@@ -1890,12 +1923,12 @@ internal sealed partial class ReplyReader : ApplicationContext
         finally { replyLookupGate.Release(); }
     }
 
-    private ReplyLookupResult FindReply(IntPtr window, CancellationToken cancellation)
+    private ReplyLookupResult FindReply(IntPtr window, CancellationToken cancellation, ChatTarget target)
     {
         ReplyLookupResult found;
         if (Native.IsClaudeDesktopWindow(window))
         {
-            found = ClaudeCodeReply.FindReply(window, cancellation);
+            found = ClaudeCodeReply.FindReply(window, cancellation, target == null ? ClaudePane.None : target.Pane);
             if (found != null) found.Source = "claude";
             return found;
         }

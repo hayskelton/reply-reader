@@ -15,19 +15,22 @@ internal sealed class ChatTarget
     internal readonly IntPtr Window;
     internal readonly string Title;
     internal readonly bool IsClaudeCode;
+    internal readonly ClaudePane Pane;
     private readonly int[] runtimeId;
 
-    internal ChatTarget(IntPtr window, string title, int[] runtimeId, bool isClaudeCode = false)
+    internal ChatTarget(IntPtr window, string title, int[] runtimeId, bool isClaudeCode = false,
+        ClaudePane pane = ClaudePane.None)
     {
         Window = window;
         Title = title;
         this.runtimeId = runtimeId;
         IsClaudeCode = isClaudeCode;
+        Pane = pane;
     }
 
-    internal static ChatTarget Capture(IntPtr window)
+    internal static ChatTarget Capture(IntPtr window, ClaudePane pane = ClaudePane.None)
     {
-        if (Native.IsClaudeDesktopWindow(window)) return ClaudeCodeReply.CaptureTarget(window);
+        if (Native.IsClaudeDesktopWindow(window)) return ClaudeCodeReply.CaptureTarget(window, pane);
         var document = ActiveReply.OpenDocument(window);
         if (document == null) return null;
         string title = document.Current.Name;
@@ -46,6 +49,7 @@ internal sealed class ChatTarget
     {
         return first == second || first != null && second != null &&
             first.Window == second.Window && first.Title == second.Title && first.IsClaudeCode == second.IsClaudeCode &&
+            first.Pane == second.Pane &&
             first.runtimeId.SequenceEqual(second.runtimeId);
     }
 

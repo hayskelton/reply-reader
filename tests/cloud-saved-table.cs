@@ -150,7 +150,7 @@ internal static class SavedTableCheck
             // resident, which would register global shortcuts and start the native bridge.
             var app = FormatterServices.GetUninitializedObject(application);
             application.GetField("activeReply", Instance).SetValue(app, active);
-            var result = application.GetMethod("FindReply", Instance).Invoke(app, new object[] { window.Handle, timeout.Token });
+            var result = application.GetMethod("FindReply", Instance).Invoke(app, new object[] { window.Handle, timeout.Token, null });
             var type = result.GetType();
             if (!Equals(type.GetField("Source", Instance).GetValue(result), "saved-title") ||
                 !Equals(type.GetField("EarlierReply", Instance).GetValue(result), true) ||

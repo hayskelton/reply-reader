@@ -53,8 +53,16 @@ internal static class ClaudeLookupCheck
                     ExpectReplyAndHighlights(Read(read, documents["Projects scrolled"], host.Handle), ScrolledReply));
                 failures += Check("Claude Code Projects reply requires its own completed toolbar", () =>
                     ExpectRejected(Read(read, documents["Projects no own toolbar"], host.Handle)));
-                failures += Check("Claude Code Projects work in progress blocks the older completed answer", () =>
-                    ExpectRejected(Read(read, documents["Projects still working"], host.Handle)));
+                failures += Check("Claude Code Projects reads the earlier completed answer while Claude works", () =>
+                    ExpectEarlierReply(Read(read, documents["Projects still working"], host.Handle), InlineReply));
+                failures += Check("Claude Code Projects finds the earlier answer before a new user turn", () =>
+                    ExpectEarlierReply(Read(read, documents["Projects new user turn"], host.Handle), InlineReply));
+                failures += Check("Project and side-thread focus stay within their own panes", () =>
+                    CheckPaneFocus(lookup, documents["Split Project"]));
+                failures += Check("Split Project offers a choice and reads only the requested pane", () =>
+                    CheckPaneReads(reader, lookup, documents["Split Project"], host.Handle));
+                failures += Check("A closed side thread does not fall through to the project chat", () =>
+                    ExpectRejected(ReadPane(reader, lookup, documents["Projects complete"], host.Handle, "SideThread")));
                 failures += Check("Completed reply separated from its status row", () =>
                     ExpectReply(Read(read, documents["Separate"], host.Handle), SeparateReply));
                 failures += Check("Scrolled reply with offscreen completion controls", () =>
@@ -147,6 +155,18 @@ internal static class ClaudeLookupCheck
             { "Projects still working", Document("Projects still working", Archive(), User(),
                 ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply)),
                 ProjectAssistant("Claude is still working", null, Paragraph("An unfinished reply."), Status())) },
+            { "Projects new user turn", Document("Projects new user turn", Archive(),
+                ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply)), User()) },
+            { "Split Project", Node(ControlType.Document, "Split Project").Add(
+                new ClaudeFixtureNode(ControlType.RadioButton, "Code") { Selected = true },
+                Group(
+                    Group(Feed("Chat messages", User(),
+                        ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply)),
+                        ProjectAssistant("Claude is still working", null, Paragraph("An unfinished project reply."))),
+                        Node(ControlType.Edit, "Project composer")),
+                    Group(Feed("Thread messages", User(),
+                        ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(SeparateReply))),
+                        Node(ControlType.Edit, "Thread composer")))) },
             { "Separate", Document("Separate", Archive(), User(), Assistant(3, Status()),
                 Group(Row(Paragraph(SeparateReply))), Footer()) },
             { "Scrolled", Document("Scrolled", true, true, Archive(), User(),
@@ -215,12 +235,51 @@ internal static class ClaudeLookupCheck
     {
         var document = Node(ControlType.Document, title).Add(
             new ClaudeFixtureNode(ControlType.RadioButton, "Code") { Selected = codeSelected },
-            new ClaudeFixtureNode(ControlType.Group, "Chat messages") { LocalRole = "feed" }.Add(Group(items)));
+            Feed("Chat messages", items));
         if (scrolled) document.Add(Node(ControlType.Button, "Scroll to bottom"));
         return document;
     }
 
     private static ClaudeFixtureNode Node(ControlType type, string name = "") { return new ClaudeFixtureNode(type, name); }
+
+    private static ClaudeFixtureNode Feed(string name, params ClaudeFixtureNode[] items)
+    {
+        return new ClaudeFixtureNode(ControlType.Group, name) { LocalRole = "feed" }.Add(Group(items));
+    }
+
+    private static void CheckPaneFocus(Type lookup, AutomationElement document)
+    {
+        var resolve = Require(lookup.GetMethod("PaneForFocus", Static, null,
+            new[] { typeof(AutomationElement), typeof(AutomationElement) }, null), "pane focus resolver");
+        var main = document.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Project composer"));
+        var side = document.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Thread composer"));
+        if (resolve.Invoke(null, new object[] { document, main }).ToString() != "ProjectChat" ||
+            resolve.Invoke(null, new object[] { document, side }).ToString() != "SideThread" ||
+            resolve.Invoke(null, new object[] { document, document }).ToString() != "Choose")
+            throw new InvalidOperationException("Pane focus did not select the corresponding transcript.");
+    }
+
+    private static object ReadPane(Assembly reader, Type lookup, AutomationElement document, IntPtr window, string pane)
+    {
+        return Require(lookup.GetMethod("ReadPane", Static), "pane reader").Invoke(null,
+            new[] { (object)document, CancellationToken.None, window, Enum.Parse(reader.GetType("ClaudePane"), pane) });
+    }
+
+    private static void CheckPaneReads(Assembly reader, Type lookup, AutomationElement document, IntPtr window)
+    {
+        var ambiguous = ReadPane(reader, lookup, document, window, "None");
+        if (Field(ambiguous, "Failure").ToString() != "ChooseClaudePane")
+            throw new InvalidOperationException("A split view without focus must ask for a pane.");
+        ExpectEarlierReply(ReadPane(reader, lookup, document, window, "ProjectChat"), InlineReply);
+        ExpectReplyAndHighlights(ReadPane(reader, lookup, document, window, "SideThread"), SeparateReply);
+    }
+
+    private static void ExpectEarlierReply(object reply, string expected)
+    {
+        ExpectReplyAndHighlights(reply, expected);
+        if (!(bool)Field(reply, "EarlierReply"))
+            throw new InvalidOperationException("The previous answer must display the Earlier reply label.");
+    }
     private static ClaudeFixtureNode Group(params ClaudeFixtureNode[] children) { return Node(ControlType.Group).Add(children); }
     private static ClaudeFixtureNode Inline(string value)
     {
@@ -526,9 +585,10 @@ internal static class ClaudeLookupCheck
         int[] afterId = second.FindFirst(TreeScope.Descendants, condition).GetRuntimeId();
         var target = Require(reader.GetType("ChatTarget"), "conversation identity type");
         var constructor = target.GetConstructors(Instance).Single();
-        var before = constructor.Invoke(new object[] { window, "Claude Code", beforeId, true });
-        var same = constructor.Invoke(new object[] { window, "Claude Code", (int[])beforeId.Clone(), true });
-        var after = constructor.Invoke(new object[] { window, "Claude Code", afterId, true });
+        var pane = Enum.Parse(reader.GetType("ClaudePane"), "ProjectChat");
+        var before = constructor.Invoke(new object[] { window, "Claude Code", beforeId, true, pane });
+        var same = constructor.Invoke(new object[] { window, "Claude Code", (int[])beforeId.Clone(), true, pane });
+        var after = constructor.Invoke(new object[] { window, "Claude Code", afterId, true, pane });
         var compare = target.GetMethod("Same", Static);
         var display = target.GetMethod("MatchesDisplay", Static);
         if (!(bool)compare.Invoke(null, new[] { before, same }) ||

@@ -6,7 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Windows.Forms;
 
-internal enum ReadTargetState { Checking, Ready, NoChat, NoReply, Unverified, Reading, NoBrowserPassage }
+internal enum ReadTargetState { Checking, Ready, NoChat, NoReply, Unverified, Reading, NoBrowserPassage, ChooseClaudePane }
 // Saved: the reply comes from the chat's saved history because the page could not confirm it.
 // Earlier: it is the newest completed reply, but a later turn is still running or was interrupted.
 internal enum ReadNote { None, Saved, Earlier }
@@ -51,6 +51,8 @@ internal sealed class ReaderTile : Form
     private readonly Label paceLabel;
     private readonly Control statusRow;
     private readonly IconButton switchButton;
+    private readonly IconButton projectChatButton;
+    private readonly IconButton sideThreadButton;
     private readonly Control remedy;
     private readonly Timer dragTimer;
     private readonly Timer progressTimer;
@@ -101,14 +103,16 @@ internal sealed class ReaderTile : Form
     private int LayoutHeight { get { return IsVertical ? VerticalHeight : TileHeight; } }
     private int Margin0 { get { return IsVertical ? 7 : 9; } }
     private bool RemedyOpen { get { return !IsVertical && problemRemedy != null && switchTitle == null; } }
-    private bool ExtraOpen { get { return switchTitle != null || RemedyOpen; } }
-    private int DisplayHeight { get { return LayoutHeight + (expanded ? TransportHeight : 0) + (ExtraOpen ? ExtraHeight : 0) + (stripOpen ? StripHeight : 0); } }
-    private int ExpandedHeight { get { return LayoutHeight + TransportHeight + ExtraHeight + StripHeight; } }
+    private bool PaneChoiceOpen { get { return targetState == ReadTargetState.ChooseClaudePane; } }
+    private int ExtraRows { get { return PaneChoiceOpen && IsVertical ? 2 : PaneChoiceOpen || switchTitle != null || RemedyOpen ? 1 : 0; } }
+    private int DisplayHeight { get { return LayoutHeight + (expanded ? TransportHeight : 0) + ExtraRows * ExtraHeight + (stripOpen ? StripHeight : 0); } }
+    private int ExpandedHeight { get { return LayoutHeight + TransportHeight + Math.Max(1, ExtraRows) * ExtraHeight + StripHeight; } }
 
     internal ReaderTile(Action read, Action stop, Action<int> moveSection, Action<int> changePace,
         bool restorePlacement = true, Action<FollowMode> changeFollowMode = null,
         Func<int[]> progress = null, Action readOther = null, Action<int> skipSeconds = null,
-        Func<string> remainingTime = null, Action bookmark = null, Func<string> bookmarkLabel = null, Action clearBookmark = null)
+        Func<string> remainingTime = null, Action bookmark = null, Func<string> bookmarkLabel = null, Action clearBookmark = null,
+        Action<ClaudePane> pickPane = null)
     {
         using (Graphics display = Graphics.FromHwnd(IntPtr.Zero)) dpiScale = display.DpiX / 96f;
         rememberPlacement = restorePlacement;
@@ -204,6 +208,8 @@ internal sealed class ReaderTile : Form
         };
         switchButton.Click += (sender, args) => { if (readOther != null) readOther(); };
         Controls.Add(switchButton);
+        projectChatButton = AddPaneChoice("Project chat", ClaudePane.ProjectChat, pickPane);
+        sideThreadButton = AddPaneChoice("Side thread", ClaudePane.SideThread, pickPane);
         remedy = new Control {
             ForeColor = SecondaryInk, Font = statusFont,
             AccessibleRole = AccessibleRole.StaticText, Visible = false
@@ -303,11 +309,25 @@ internal sealed class ReaderTile : Form
 
     internal void SetReadTarget(string title, ReadTargetState state, ReadNote targetNoteValue = ReadNote.None)
     {
+        bool choiceWasOpen = PaneChoiceOpen;
         if (problemHeadline != null && !string.Equals(title, targetTitle, StringComparison.Ordinal)) ClearProblem();
         targetTitle = title;
         targetState = state;
         targetNote = targetNoteValue;
-        UpdateStatus();
+        if (choiceWasOpen != PaneChoiceOpen) FitContent();
+        else UpdateStatus();
+    }
+
+    private IconButton AddPaneChoice(string label, ClaudePane pane, Action<ClaudePane> pickPane)
+    {
+        var button = new IconButton {
+            Text = label, AccessibleName = "Read " + label, Glyph = TileGlyph.None,
+            BackColor = Color.FromArgb(241, 240, 252), ForeColor = TextInk, Font = statusFont,
+            HoverColor = Hover, Cursor = Cursors.Hand, Visible = false, Unit = () => dpiScale * zoom
+        };
+        if (pickPane != null) button.Click += (sender, args) => pickPane(pane);
+        Controls.Add(button);
+        return button;
     }
 
     internal void SetPreflight(string text)
@@ -406,6 +426,7 @@ internal sealed class ReaderTile : Form
             statusText = "Select text";
             statusSource = "Chrome";
         }
+        else if (targetState == ReadTargetState.ChooseClaudePane) statusText = "Choose a pane";
         else if (targetState == ReadTargetState.NoReply) statusText = "No reply yet";
         else if (targetState == ReadTargetState.Unverified) statusText = "Checking reply";
         else statusText = "Checking…";
@@ -926,6 +947,7 @@ internal sealed class ReaderTile : Form
             {
                 if (!tile.expanded && tile.secondaryControls.Contains(control)) continue;
                 if (control == tile.switchButton && tile.switchTitle == null) continue;
+                if ((control == tile.projectChatButton || control == tile.sideThreadButton) && !tile.PaneChoiceOpen) continue;
                 if (control == tile.remedy && !tile.RemedyOpen) continue;
                 if (control == tile.readingStrip && !tile.stripOpen) continue;
                 control.DrawToBitmap(image, control.Bounds);
@@ -980,10 +1002,17 @@ internal sealed class ReaderTile : Form
         int top = LayoutHeight + (expanded ? TransportHeight : 0) - 3;
         var slot = ScaleBounds(new Rectangle(Margin0, top, LayoutWidth - 2 * Margin0, ExtraHeight - 4));
         switchButton.Bounds = slot;
-        switchButton.Visible = switchTitle != null;
+        switchButton.Visible = switchTitle != null && !PaneChoiceOpen;
         remedy.Bounds = slot;
-        remedy.Visible = RemedyOpen;
-        if (ExtraOpen) top += ExtraHeight;
+        remedy.Visible = RemedyOpen && !PaneChoiceOpen;
+        int paneWidth = LayoutWidth - 2 * Margin0;
+        int half = (paneWidth - 4) / 2;
+        projectChatButton.Bounds = IsVertical ? slot : ScaleBounds(new Rectangle(Margin0, top, half, ExtraHeight - 4));
+        sideThreadButton.Bounds = IsVertical ? ScaleBounds(new Rectangle(Margin0, top + ExtraHeight, paneWidth, ExtraHeight - 4)) :
+            ScaleBounds(new Rectangle(Margin0 + half + 4, top, paneWidth - half - 4, ExtraHeight - 4));
+        projectChatButton.Visible = PaneChoiceOpen;
+        sideThreadButton.Visible = PaneChoiceOpen;
+        top += ExtraRows * ExtraHeight;
         readingStrip.Bounds = ScaleBounds(new Rectangle(Margin0, top, LayoutWidth - 2 * Margin0, 31));
         PlaceResizeGrip();
         ResumeLayout();
@@ -1004,6 +1033,8 @@ internal sealed class ReaderTile : Form
         buttonFont = new Font("Segoe UI", 9f * zoom, FontStyle.Bold);
         paceLabel.Font = buttonFont;
         switchButton.Font = statusFont;
+        projectChatButton.Font = statusFont;
+        sideThreadButton.Font = statusFont;
         remedy.Font = statusFont;
         oldStatusFont.Dispose();
         oldButtonFont.Dispose();

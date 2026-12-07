@@ -50,6 +50,24 @@ internal static class DiagnosticsCheck
         }
     }
 
+    private static void CheckPaneChooser()
+    {
+        using (var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false))
+            foreach (bool vertical in new[] { false, true })
+            {
+                tile.SetVertical(vertical);
+                tile.SetReadTarget("Claude Code", ReadTargetState.Ready);
+                var regular = tile.ClientSize;
+                tile.SetReadTarget("Claude Code", ReadTargetState.ChooseClaudePane);
+                var choices = tile.Controls.OfType<System.Windows.Forms.Button>()
+                    .Where(button => button.Text == "Project chat" || button.Text == "Side thread").ToArray();
+                Check(choices.Length == 2 && choices.All(button => tile.ClientRectangle.Contains(button.Bounds)));
+                Check(!choices[0].Bounds.IntersectsWith(choices[1].Bounds) && tile.ClientSize.Height > regular.Height);
+                tile.SetReadTarget("Project chat", ReadTargetState.Ready, ReadNote.Earlier);
+                Check(tile.ClientSize == regular);
+            }
+    }
+
     private static void CheckPlaybackButtonPositions(bool vertical)
     {
         using (var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false))
@@ -681,6 +699,7 @@ internal static class DiagnosticsCheck
         CheckPlaybackButtonPress(false);
         CheckPlaybackButtonPress(true);
         CheckVerticalPlayer();
+        CheckPaneChooser();
         CheckSentenceScreenshot();
         return new[] {
             "PASS: 13 unique read IDs, each with one terminal outcome. Late duplicate ignored.",
@@ -695,6 +714,7 @@ internal static class DiagnosticsCheck
             "PASS: Chrome player accepts eight native speeds, skips ten playback seconds in paused PCM, and estimates unbuffered source words.",
             "PASS: Startup selects 1× without FFmpeg and keeps a saved speed for when FFmpeg is available.",
             "PASS: Both tile layouts keep Pause and Stop in place when the reading strip opens and closes.",
+            "PASS: The pane chooser fits both tile layouts and closes after selecting a target.",
             "PASS: The tall vertical player preserves its nearer screen edge and hover opens every transport control in place.",
             "PASS: Pause and Stop dispatch once on the first press, and Pause holds pending playback.",
             "PASS: Speech generation stops a window ahead of a paused listener, widens with pace, ignores an ungenerated jump target, and ends promptly; the Read ended record carries content-free spend figures.",

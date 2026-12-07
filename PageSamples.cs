@@ -106,7 +106,8 @@ internal sealed class PageSamples
     internal void Defer() { nextSample = clock.ElapsedMilliseconds + 500; }
 
     internal static void CaptureAttempt(string settings, string readId, IntPtr window,
-        DateTimeOffset pressed, DateTimeOffset until, bool claudeCode = false)
+        DateTimeOffset pressed, DateTimeOffset until, bool claudeCode = false, ClaudePane requestedPane = ClaudePane.None,
+        ChatTarget expectedTarget = null)
     {
         string detail = "read_id=" + readId;
         if (claudeCode) detail += " source=ClaudeCode";
@@ -124,8 +125,8 @@ internal sealed class PageSamples
             ChatTarget target = null;
             if (claudeCode)
             {
-                target = ChatTarget.Capture(window);
-                scope = ClaudeCodeReply.FindCaptureScope(window, out document);
+                target = expectedTarget;
+                scope = ClaudeCodeReply.FindCaptureScope(window, target == null ? ClaudePane.None : target.Pane, out document);
                 area = target == null || scope == null ? Rectangle.Empty : ClaudeAttemptArea(document, scope);
             }
             else
@@ -143,7 +144,7 @@ internal sealed class PageSamples
                 return;
             }
 
-            if (!AttemptViewCurrent(window, document, scope, title, crop, pressed, target) ||
+            if (!AttemptViewCurrent(window, document, scope, title, crop, pressed, target, requestedPane) ||
                 !AttemptEnabled(settings, until, claudeCode))
             {
                 ReadTiming.LogEvent(settings, "Read attempt screenshot skipped: view or review changed", detail);
@@ -151,7 +152,7 @@ internal sealed class PageSamples
             }
             using (Bitmap image = CopyScreen(crop))
             {
-                if (!AttemptViewCurrent(window, document, scope, title, crop, pressed, target) ||
+                if (!AttemptViewCurrent(window, document, scope, title, crop, pressed, target, requestedPane) ||
                     !AttemptEnabled(settings, until, claudeCode))
                 {
                     ReadTiming.LogEvent(settings, "Read attempt screenshot skipped: view or review changed", detail);
@@ -191,11 +192,11 @@ internal sealed class PageSamples
     }
 
     private static bool AttemptViewCurrent(IntPtr window, AutomationElement document, AutomationElement scope, string title,
-        Rectangle crop, DateTimeOffset pressed, ChatTarget target)
+        Rectangle crop, DateTimeOffset pressed, ChatTarget target, ClaudePane requestedPane)
     {
         if (DateTimeOffset.Now - pressed >= TimeSpan.FromSeconds(3) || document.Current.Name != title ||
             !Native.CanReadWindow(window) || Native.UncoveredArea(window, crop) != crop) return false;
-        if (target != null && (!ChatTarget.Same(target, ChatTarget.Capture(window)) ||
+        if (target != null && (!ChatTarget.Same(target, ChatTarget.Capture(window, requestedPane)) ||
             !ClaudeAttemptArea(document, scope).Contains(crop))) return false;
         // Codex can display another app in a pane inside the same native window.
         // Recheck the conversation bounds and exclude embedded documents before saving any pixels.
