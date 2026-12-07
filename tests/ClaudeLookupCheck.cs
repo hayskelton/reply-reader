@@ -47,13 +47,13 @@ internal static class ClaudeLookupCheck
                 int failures = 0;
                 failures += Check("Completed inline reply", () =>
                     ExpectReply(Read(read, documents["Inline"], host.Handle), InlineReply, InlineDetail));
-                failures += Check("Completed Claude Code Projects reply with an attached Copy toolbar", () =>
+                failures += Check("Completed Claude Code Projects reply after a divider", () =>
                     ExpectReplyAndHighlights(Read(read, documents["Projects complete"], host.Handle), InlineReply, InlineDetail));
                 failures += Check("Claude Code Projects reply kept above its offscreen Copy toolbar", () =>
                     ExpectReplyAndHighlights(Read(read, documents["Projects scrolled"], host.Handle), ScrolledReply));
                 failures += Check("Claude Code Projects reply requires its own completed toolbar", () =>
                     ExpectRejected(Read(read, documents["Projects no own toolbar"], host.Handle)));
-                failures += Check("Claude Code Projects reads the earlier completed answer while Claude works", () =>
+                failures += Check("Claude Code Projects reads an earlier answer after a divider while Claude works", () =>
                     ExpectEarlierReply(Read(read, documents["Projects still working"], host.Handle), InlineReply));
                 failures += Check("Claude Code Projects finds the earlier answer before a new user turn", () =>
                     ExpectEarlierReply(Read(read, documents["Projects new user turn"], host.Handle), InlineReply));
@@ -146,14 +146,15 @@ internal static class ClaudeLookupCheck
             { "Inline", Document("Inline", Archive(), User(),
                 Assistant(3, Paragraph(InlineReply), Paragraph(InlineDetail), Actions())) },
             { "Projects complete", Document("Projects complete", Archive(), User(),
-                ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply), Paragraph(InlineDetail))) },
+                ProjectAssistant("Message 3", Actions(canReadAloud: false), true,
+                    Paragraph(InlineReply), Paragraph(InlineDetail))) },
             { "Projects scrolled", Document("Projects scrolled", true, true, Archive(), User(),
                 ProjectAssistant("Message 3", Actions(offscreen: true, canReadAloud: false), Paragraph(ScrolledReply))) },
             { "Projects no own toolbar", Document("Projects no own toolbar", Archive(), User(),
-                ProjectAssistant("Message 3", null, Paragraph("A partial reply."),
+                ProjectAssistant("Message 3", null, true, Paragraph("A partial reply."),
                     Widget(Actions(canReadAloud: false)))) },
             { "Projects still working", Document("Projects still working", Archive(), User(),
-                ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply)),
+                ProjectAssistant("Message 3", Actions(canReadAloud: false), true, Paragraph(InlineReply)),
                 ProjectAssistant("Claude is still working", null, Paragraph("An unfinished reply."), Status())) },
             { "Projects new user turn", Document("Projects new user turn", Archive(),
                 ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply)), User()) },
@@ -500,12 +501,20 @@ internal static class ClaudeLookupCheck
 
     private static ClaudeFixtureNode ProjectAssistant(string label, ClaudeFixtureNode toolbar, params ClaudeFixtureNode[] body)
     {
+        return ProjectAssistant(label, toolbar, false, body);
+    }
+
+    private static ClaudeFixtureNode ProjectAssistant(string label, ClaudeFixtureNode toolbar, bool afterDivider,
+        params ClaudeFixtureNode[] body)
+    {
         var wrapper = new ClaudeFixtureNode(ControlType.Group) { ClassName = "group/msg group/message-row" };
         wrapper.Add(Node(ControlType.Button, "Show details"), Status(),
             Row(Author("Claude responded at 10:00")).Add(body));
         if (toolbar != null) wrapper.Add(toolbar);
         wrapper.Add(Paragraph("10:00 AM"));
-        return new ClaudeFixtureNode(ControlType.Group, label) { LocalRole = "article" }.Add(wrapper);
+        var article = new ClaudeFixtureNode(ControlType.Group, label) { LocalRole = "article" };
+        if (afterDivider) article.Add(Node(ControlType.Separator));
+        return article.Add(wrapper);
     }
 
     private static ClaudeFixtureNode User()

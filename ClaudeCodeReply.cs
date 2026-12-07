@@ -110,7 +110,7 @@ internal static class ClaudeCodeReply
         foreach (var message in messages.Skip(1))
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!IsProjectMessageRow(Tree.GetFirstChild(message))) continue;
+            if (FindProjectMessageRow(message) == null) continue;
             var earlier = ReadMessage(window, document, feed, codeTab, text, message, scrollScope, cancellation);
             if (string.IsNullOrWhiteSpace(earlier.Text)) continue;
             earlier.EarlierReply = true;
@@ -123,16 +123,16 @@ internal static class ClaudeCodeReply
         SelectionItemPattern codeTab, TextPattern text, AutomationElement message, AutomationElement scrollScope,
         CancellationToken cancellation)
     {
-        var row = Tree.GetFirstChild(message);
-        if (IsProjectMessageRow(row))
+        var projectRow = FindProjectMessageRow(message);
+        if (projectRow != null)
         {
-            var projectAuthor = AssistantAuthor(ProjectAssistantRow(row));
+            var projectAuthor = AssistantAuthor(ProjectAssistantRow(projectRow));
             if (projectAuthor == null || !IsNumberedMessage(message))
                 return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
             return ReadCompletedRow(window, document, feed, codeTab, text, Tree.GetNextSibling(projectAuthor),
-                null, null, cancellation, projectWrapper: row);
+                null, null, cancellation, projectWrapper: projectRow);
         }
-        var author = AssistantAuthor(row);
+        var author = AssistantAuthor(Tree.GetFirstChild(message));
         if (author == null) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
 
         AutomationElement footer;
@@ -325,7 +325,7 @@ internal static class ClaudeCodeReply
         {
             var message = messages[index];
             if (!ActiveReply.HasDocumentParent(message, feed) &&
-                (IsNumberedMessage(message) || IsProjectMessageRow(Tree.GetFirstChild(message)))) yield return message;
+                (IsNumberedMessage(message) || FindProjectMessageRow(message) != null)) yield return message;
         }
     }
 
@@ -334,10 +334,14 @@ internal static class ClaudeCodeReply
         return article.Current.Name.StartsWith("Message ", StringComparison.Ordinal);
     }
 
-    private static bool IsProjectMessageRow(AutomationElement row)
+    private static AutomationElement FindProjectMessageRow(AutomationElement message)
     {
+        // Claude Projects can put a divider before the message wrapper.
+        var row = Tree.GetFirstChild(message);
+        while (row != null && row.Current.ControlType == ControlType.Separator)
+            row = Tree.GetNextSibling(row);
         return row != null && row.Current.ControlType == ControlType.Group &&
-            HasClass(row, "group/message-row") && HasClass(row, "group/msg");
+            HasClass(row, "group/message-row") && HasClass(row, "group/msg") ? row : null;
     }
 
     private static AutomationElement AssistantAuthor(AutomationElement row)
