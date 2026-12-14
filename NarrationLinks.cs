@@ -26,11 +26,13 @@ internal static class NarrationLinks
     private static readonly Regex EndOfThought = new Regex(@"[.!?。！？][\s""'”’)\]*_~]*$");
     private static readonly Regex Abbreviation = new Regex(@"(?:\b(?:[a-z]\.){2,}|\b(?:dr|mr|mrs|ms|prof|st|vs|fig|no)\.)\s*$", RegexOptions.IgnoreCase);
     private static readonly Regex Suffix = new Regex(@"\uE142(?:[ \t.,:;·•|)\](*_~\-–—/&]|\band\b|\uE142)*$", RegexOptions.IgnoreCase);
+    private static readonly Regex LinkAfterStop = new Regex(@"[.!?。！？][\s""'”’)\]*_~]*(?<link>\uE142)");
     private static readonly Regex Parenthetical = new Regex(
         @"\((?<intro>[ \t]*(?:(?:see(?:\s+also)?|cf\.?|" + Cue + @")\s*[:.,]?\s*)?)\uE142" +
         @"(?:[ \t.,;·•|/_*&\-–—]|\band\b|\uE142)*\)", RegexOptions.IgnoreCase);
 
-    internal static string Mask(string text, IList<Tuple<int, int>> anchors, bool selected = false)
+    internal static string Mask(string text, IList<Tuple<int, int>> anchors, bool selected = false,
+        bool keepStandaloneLinks = false)
     {
         if (selected || string.IsNullOrEmpty(text) || anchors == null || anchors.Count == 0) return text;
         char[] shape = text.ToCharArray();
@@ -78,7 +80,8 @@ internal static class NarrationLinks
             }
             inSources = false;
             bool standaloneItem = sourceSuffix.Success && Layout.IsMatch(ListItem.Replace(lead, ""));
-            if (standaloneItem && (inActions || MarkdownHeading.IsMatch(full) || Regex.IsMatch(lead, @"^\s*[-*+]\s+\[[ xX]\]"))) continue;
+            if (standaloneItem && (keepStandaloneLinks || inActions || MarkdownHeading.IsMatch(full) ||
+                Regex.IsMatch(lead, @"^\s*[-*+]\s+\[[ xX]\]"))) continue;
             if (!ListItem.IsMatch(full)) inActions = false;
             if (sourceSuffix.Success)
             {
@@ -98,18 +101,30 @@ internal static class NarrationLinks
             }
             var tail = Suffix.Match(full);
             if (!tail.Success) continue;
-            string before = full.Substring(0, tail.Index);
+            int tailStart = tail.Index;
+            string before = full.Substring(0, tailStart);
+            if (keepStandaloneLinks && !ClosesStatement(before))
+            {
+                // The last word of a sentence may itself be a link. Keep it
+                // when a separate group of citations follows the sentence.
+                var next = LinkAfterStop.Match(tail.Value);
+                if (next.Success)
+                {
+                    tailStart += next.Groups["link"].Index;
+                    before = full.Substring(0, tailStart);
+                }
+            }
             bool standalone = Layout.IsMatch(ListItem.Replace(before, ""));
             if (standalone && InlineContinuation(outline, line, lines, i, full, tail)) continue;
-            int firstLink = line.Index + tail.Index;
+            int firstLink = line.Index + tailStart;
             if (standalone || ClosesStatement(before))
-                Blank(result, standalone ? line.Index : firstLink, standalone ? full.Length : full.Length - tail.Index);
+                Blank(result, standalone ? line.Index : firstLink, standalone ? full.Length : full.Length - tailStart);
             else if ((sourceNames.Contains(firstLink) && !NeedsObject.IsMatch(before)) ||
                 (numericNotes.Contains(firstLink) && before.Length != 0 && char.IsLetterOrDigit(before[before.Length - 1])))
             {
                 // In "It worked[1]." the final stop belongs to the prose.
                 int stop = full.TrimEnd().Length - 1;
-                Blank(result, firstLink, full.Length - tail.Index);
+                Blank(result, firstLink, full.Length - tailStart);
                 if (stop >= 0 && ".!?".IndexOf(full[stop]) >= 0) result[line.Index + stop] = full[stop];
             }
         }

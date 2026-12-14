@@ -55,6 +55,8 @@ try {
     } finally { $archive.Dispose() }
     $env:Path = $scratch + ';' + $originalPath
     & (Join-Path $PSScriptRoot 'Test-ChromeAudioFollow.ps1') -ReaderPath $ReaderPath -VerifyPcm
+    & (Join-Path $PSScriptRoot 'Test-ChromeAudioFollow.ps1') -ReaderPath $ReaderPath -VerifyPcm -Desktop
+    & (Join-Path $PSScriptRoot 'Test-ChromeAudioFollow.ps1') -ReaderPath $ReaderPath -VerifyPcm -Desktop -Prealign
 } finally {
     $env:Path = $originalPath
     # The hosted VM owns both dependency folders and is discarded after the job.

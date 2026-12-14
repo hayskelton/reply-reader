@@ -11,6 +11,8 @@ internal static class ClaudeLookupCheck
     private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
     private const string OlderReply = "This answer belongs to the previous turn.";
+    private const string SavedParagraph = "The afternoon breeze reached the harbor before sunset and the last ferry " +
+        "carried our visitors to the island in time for dinner.";
     private const string InlineReply = "The forecast is ready for review.";
     private const string InlineDetail = "The cash schedule includes the open items.";
     private const string SeparateReply = "The pilot plan has three steps.";
@@ -45,6 +47,20 @@ internal static class ClaudeLookupCheck
                 if (documents.Count != cases.Count)
                     throw new InvalidOperationException("The provider did not expose all fixture documents.");
                 int failures = 0;
+                failures += Check("Desktop selection stays inside the chosen text and rejects hidden, empty and password fields", () => {
+                    var pick = reader.GetType("SelectedText").GetMethod("DesktopRange", Static);
+                    Func<string,object> selected = name => pick.Invoke(null, new object[] { host.Handle, documents[name] });
+                    var result = selected("Desktop selection");
+                    if (result == null || (string)Field(result, "Text") != InlineReply ||
+                        !(bool)Field(result, "Selected") || Field(result, "Page") == null ||
+                        selected("Password selection") != null || selected("Hidden selection") != null ||
+                        selected("Inline") != null) throw new Exception("Selection boundary failed");
+                    CheckPreparedLine(Field(result, "Page"), new[] { InlineReply });
+                });
+                failures += Check("Codex reads the clicked pane, including its composer, without crossing between replies", () =>
+                    CheckCodexSplit(reader, documents["Codex split"]));
+                failures += Check("Codex recovers a highlight range for a rendered change without treating it as exact", () =>
+                    CheckChangedReply(reader, documents["Codex rendered change"]));
                 failures += Check("Completed inline reply", () =>
                     ExpectReply(Read(read, documents["Inline"], host.Handle), InlineReply, InlineDetail));
                 failures += Check("Completed Claude Code Projects reply after a divider", () =>
@@ -124,6 +140,20 @@ internal static class ClaudeLookupCheck
     {
         return new Dictionary<string, ClaudeFixtureNode>
         {
+            { "Codex rendered change", Node(ControlType.Document, "Codex rendered change").Add(
+                CodexFeed(SavedParagraph.Replace("harbor before", "harbor toolbar before"))) },
+            { "Codex split", Node(ControlType.Document, "Codex split").Add(
+                CodexFeed("Parent answer."),
+                new ClaudeFixtureNode(ControlType.Pane, "Custom tab title") { AutomationId = "app-shell-tab-panel-app-shell-tab:8" }
+                    .Add(CodexFeed("Side answer."), Node(ControlType.Edit, "Side composer")),
+                new ClaudeFixtureNode(ControlType.Pane, "Empty side tab") { AutomationId = "app-shell-tab-panel-app-shell-tab:9" }
+                    .Add(Node(ControlType.Edit, "Empty composer"))) },
+            { "Desktop selection", Node(ControlType.Document, "Desktop selection").Add(
+                Paragraph("Before."), new ClaudeFixtureNode(ControlType.Text, "Chosen") { Content = InlineReply, SelectedText = true }, Paragraph("After.")) },
+            { "Password selection", new ClaudeFixtureNode(ControlType.Document, "Password selection") { Password = true }
+                .Add(new ClaudeFixtureNode(ControlType.Text, "Masked") { Content = InlineReply, SelectedText = true }) },
+            { "Hidden selection", Node(ControlType.Document, "Hidden selection").Add(
+                new ClaudeFixtureNode(ControlType.Text, "Hidden") { Content = InlineReply, SelectedText = true, HiddenText = true }) },
             { "Codex stacked cards", Node(ControlType.Document, "Codex stacked cards").Add(
                 Paragraph(InlineReply), Group(
                     new ClaudeFixtureNode(ControlType.Button, "Open example.txt") { Content = "Open example.txt" },
@@ -242,6 +272,59 @@ internal static class ClaudeLookupCheck
     }
 
     private static ClaudeFixtureNode Node(ControlType type, string name = "") { return new ClaudeFixtureNode(type, name); }
+
+    private static ClaudeFixtureNode CodexFeed(string answer)
+    {
+        return new ClaudeFixtureNode(ControlType.Group, "Conversation") { ClassName = "thread-scroll-container" }
+            .Add(Group(new ClaudeFixtureNode(ControlType.Text, "ChatGPT said:") { Content = "ChatGPT said:" }, new ClaudeFixtureNode(ControlType.Text, answer) { Content = answer }, Node(ControlType.Button, "Copy"), Node(ControlType.Button, "Read aloud")));
+    }
+
+    private static void CheckChangedReply(Assembly reader, AutomationElement document)
+    {
+        var lookup = reader.GetType("ActiveReply").GetMethod("FindRenderedReply", Static);
+        Func<string, bool, bool> found = (text, anchors) => {
+            object[] args = { document, null, text, (Func<bool>)(() => true), null, anchors };
+            var range = (TextPatternRange)lookup.Invoke(null, args);
+            if (range != null && range.GetText(-1).Trim() != SavedParagraph.Replace("harbor before", "harbor toolbar before"))
+                throw new Exception("Highlight range included the wrong text");
+            return range != null;
+        };
+        if (found(SavedParagraph, false) || !found(SavedParagraph, true) || found(OlderReply, true))
+            throw new Exception("Rendered changes need an independent highlight-only range");
+        var latest = reader.GetType("ActiveReply").GetMethod("FindLatestForHighlight", Static);
+        foreach (var script in new[] { SavedParagraph, OlderReply, SavedParagraph.Replace("harbor before", "harbor toolbar before") })
+        {
+            object[] args = { document, script, (Func<bool>)(() => true), null, false };
+            var range = (TextPatternRange)latest.Invoke(null, args);
+            if ((range != null) != (script != OlderReply) || (bool)args[4] != (script == SavedParagraph))
+                throw new Exception("Latest range must retain exact, similar and unrelated classifications");
+        }
+    }
+
+    private static void CheckCodexSplit(Assembly reader, AutomationElement document)
+    {
+        var type = reader.GetType("CodexChatPane", true);
+        var feeds = (AutomationElement[])type.GetMethod("Conversations", Static).Invoke(null, new object[] { document });
+        if (feeds.Length != 2) throw new Exception("Expected two mounted transcripts");
+        Func<string, object> scopeFor = name => type.GetMethod("Resolve", Static).Invoke(null, new object[] {
+            document, feeds, document.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, name)) });
+        foreach (var example in new[] { new[] { "Parent answer.", "Parent answer." }, new[] { "Side composer", "Side answer." },
+            new[] { "Side answer.", "Side answer." } })
+        {
+            var scope = scopeFor(example[0]);
+            object[] args = { document, scope, null, (Func<bool>)(() => true), null, false };
+            var range = (TextPatternRange)reader.GetType("ActiveReply").GetMethod("FindRenderedReply", Static).Invoke(null, args);
+            if (range == null || range.GetText(-1).Trim() != example[1])
+                throw new Exception("Wrong completed answer for " + example[0]);
+            var page = Activator.CreateInstance(reader.GetType("PageReply"), Instance, null,
+                new object[] { IntPtr.Zero, document.Current.Name, example[1], document, range, range.GetText(-1),
+                    false, null, false, scope, false }, null);
+            CheckPreparedLine(page, new[] { example[1] });
+        }
+        var empty = scopeFor("Empty composer");
+        if (empty == null || (bool)type.GetMethod("Mounted", Instance).Invoke(empty, null))
+            throw new Exception("Empty side tab could fall through to the parent");
+    }
 
     private static ClaudeFixtureNode Feed(string name, params ClaudeFixtureNode[] items)
     {
@@ -414,7 +497,7 @@ internal static class ClaudeLookupCheck
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)).Cast<AutomationElement>()
             .Single(link => { object supported; return link.TryGetCurrentPattern(TextPattern.Pattern, out supported); });
         foreach (var provider in new[] {document, selectedLink})
-            if ((string)readSelection.Invoke(null, new object[] {provider, null, false}) != "Supporting file")
+            if ((string)readSelection.Invoke(null, new object[] {provider, null, false, null}) != "Supporting file")
                 throw new InvalidOperationException("Reading a deliberately selected link lost its visible label.");
     }
 
@@ -458,7 +541,7 @@ internal static class ClaudeLookupCheck
         var selected = Require(reader.GetType("SelectedText").GetMethod("ReadRanges", Static), "Codex text selection lookup");
         foreach (var provider in new[] { document, lastCell })
         {
-            object[] args = { provider, null, false };
+            object[] args = { provider, null, false, null };
             if ((string)selected.Invoke(null, args) != LastCell || args[1] == null)
                 throw new InvalidOperationException("The Codex selection entry point lost the selected table cell.");
         }
@@ -557,9 +640,96 @@ internal static class ClaudeLookupCheck
             throw new InvalidOperationException("The highlight range does not cover the expected reply.");
     }
 
+    private static void CheckPreparedLine(object page, string[] sections)
+    {
+        var type = page.GetType();
+        type.GetProperty("Sections", Instance).SetValue(page, sections, null);
+        type.GetMethod("IndexBody", Instance).Invoke(page, null);
+        var words = sections[0].TrimEnd('.').Split(' ');
+        string[] initial = { null, words[0], words[1] };
+        type.GetMethod("SelectRange", Instance).Invoke(page, new object[] { 0, initial });
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Func<bool> current = () => true;
+        var layout = type.GetMethod("WarmLayout", Instance).Invoke(page, new object[] { current, 900, null });
+        if (layout == null) throw new Exception("No verified layout prepared before audio");
+        var check = type.GetMethod("ValidateLayout", Instance);
+        if (!(bool)check.Invoke(page, new object[] { layout, current }) ||
+            (bool)check.Invoke(page, new object[] { layout, (Func<bool>)(() => false) }))
+            throw new Exception("Warm layout validation did not follow foreground ownership");
+        var at = layout.GetType().GetMethod("Lookup", Instance);
+        var missed = new object[] { 0, new[] { "neverinthefixture" }, false };
+        if (Field(at.Invoke(layout, missed), "Word") != null || !(bool)missed[2])
+            throw new Exception("Unrecognized speech must not trigger a scroll");
+        var warmWord = at.Invoke(layout, new object[] { 0, initial, false });
+        if (Field(warmWord, "Word") == null) throw new Exception("Warm layout missed the opening word");
+        if (sections.Length > 1)
+        {
+            var next = sections[1].Split(' ');
+            var later = at.Invoke(layout, new object[] { 1, new string[] { null, next[0], next[1] }, false });
+            if (Field(later, "Word") == null) throw new Exception("Warm layout missed the next section");
+            var seed = type.GetMethod("WarmLayout", Instance).Invoke(page, new object[] { current, 0, null });
+            if (seed == null) throw new Exception("Startup cutoff discarded the pending word map");
+            var renew = type.GetMethod("RenewLayout", Instance);
+            var refresh = seed.GetType().GetProperty("RefreshAfterMs", Instance);
+            if ((int)refresh.GetValue(seed, null) != 30 || (int)refresh.GetValue(layout, null) != 60)
+                throw new Exception("Pending lookups need extra time before layout expiry");
+            Func<object, int> size = map => ((System.Collections.IDictionary)Field(map, "Positions")).Count;
+            // Simulate the time budget expiring inside the first sentence query.
+            var worker = seed.GetType().GetMethod("Fork", Instance).Invoke(seed, null);
+            type.GetMethod("FillLayout", Instance).Invoke(page, new object[] {
+                worker, current, (Func<bool>)(() => false) });
+            if (size(worker) != 0 || Field(worker, "Rows") == null ||
+                size(renew.Invoke(page, new object[] { worker, current, 1 })) != 1)
+                throw new Exception("A slow sentence lookup lost its place or blocked on the word");
+            var partial = renew.Invoke(page, new object[] { seed, current, 1 });
+            if (partial != null && size(partial) == 0)
+                partial = renew.Invoke(page, new object[] { partial, current, 1 });
+            if (partial == null || size(partial) != 1 || size(seed) != 0)
+                throw new Exception("Incremental lookup mutated the displayed map or exceeded its slice");
+            if (renew.Invoke(page, new object[] { partial, (Func<bool>)(() => false), 1 }) != null)
+                throw new Exception("Continued preparing after focus loss");
+            var cursor = partial;
+            for (int i = 0; i < 40 && size(cursor) < size(layout); i++)
+                cursor = renew.Invoke(page, new object[] { cursor, current, 2 });
+            if (size(partial) != 1 || size(cursor) != size(layout) ||
+                Field(at.Invoke(cursor, new object[] { 1, new string[] { null, next[0], next[1] }, false }), "Word") == null)
+                throw new Exception("Playback did not finish preparing the second section");
+            var lines = (Array)Field(cursor, "Lines");
+            var old = lines.GetValue(0);
+            lines.SetValue(Activator.CreateInstance(old.GetType()), 0);
+            if (renew.Invoke(page, new object[] { cursor, current, 1 }) != null)
+                throw new Exception("An expired layout survived a viewport change");
+            var rebuild = type.GetMethod("RebuildLayout", Instance);
+            var anchor = new string[] { null, next[0], next[1] };
+            var fresh = rebuild.Invoke(page, new object[] { 1, anchor, current });
+            if (fresh == null || Field(at.Invoke(fresh, new object[] { 1, anchor, false }), "Word") == null ||
+                Field(at.Invoke(fresh, new object[] { 0, initial, false }), "Word") != null ||
+                rebuild.Invoke(page, new object[] { 1, anchor, (Func<bool>)(() => false) }) != null)
+                throw new Exception("Rebuilt map did not restart at the current paragraph");
+        }
+        var frame = type.GetMethod("PrepareLine", Instance).Invoke(page, new object[] { 0, initial, current, clock });
+        if (frame == null) throw new Exception("No native positions prepared");
+        var locate = frame.GetType().GetMethod("Locate", Instance);
+        var start = (long)Field(frame, "checkedAt");
+        int previous = -1;
+        for (int i = 0; i < 2; i++)
+        {
+            var cue = new[] { i == 0 ? null : words[i-1], words[i], i+1 < words.Length ? words[i+1] : null };
+            // 200 ms source onsets at 2x while the accessibility worker is busy.
+            var point = locate.Invoke(frame, new object[] { 0, cue, start + i * 100L });
+            var boxes = (Array)Field(point, "Word");
+            if (boxes == null || boxes.Length != 1) throw new Exception("Missing word at 2x");
+            var box = boxes.GetValue(0);
+            int left = (int)box.GetType().GetProperty("Left").GetValue(box, null);
+            if (left <= previous) throw new Exception("Native position did not advance");
+            previous = left;
+        }
+    }
+
     private static void ExpectReplyAndHighlights(object result, params string[] paragraphs)
     {
         var page = VerifySpokenReply(result, paragraphs);
+        if (paragraphs[0] == InlineReply) CheckPreparedLine(page, paragraphs);
         page.GetType().GetProperty("Sections", Instance).SetValue(page, paragraphs, null);
         page.GetType().GetMethod("IndexBody", Instance).Invoke(page, null);
         var words = Field(page, "words");
@@ -595,9 +765,9 @@ internal static class ClaudeLookupCheck
         var target = Require(reader.GetType("ChatTarget"), "conversation identity type");
         var constructor = target.GetConstructors(Instance).Single();
         var pane = Enum.Parse(reader.GetType("ClaudePane"), "ProjectChat");
-        var before = constructor.Invoke(new object[] { window, "Claude Code", beforeId, true, pane });
-        var same = constructor.Invoke(new object[] { window, "Claude Code", (int[])beforeId.Clone(), true, pane });
-        var after = constructor.Invoke(new object[] { window, "Claude Code", afterId, true, pane });
+        var before = constructor.Invoke(new object[] { window, "Claude Code", beforeId, true, pane, null, null, null });
+        var same = constructor.Invoke(new object[] { window, "Claude Code", (int[])beforeId.Clone(), true, pane, null, null, null });
+        var after = constructor.Invoke(new object[] { window, "Claude Code", afterId, true, pane, null, null, null });
         var compare = target.GetMethod("Same", Static);
         var display = target.GetMethod("MatchesDisplay", Static);
         if (!(bool)compare.Invoke(null, new[] { before, same }) ||

@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Forms;
@@ -29,8 +30,9 @@ internal sealed class PageSamples
     private readonly Action<string> onResult;
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private long nextSample;
-    private int count;
-    private Task save;
+    private volatile int count;
+    private volatile Task save;
+    private volatile bool stopped;
 
     internal PageSamples(string settingsFolder, DateTimeOffset deadline, string claudeReadId = null,
         string codexReadId = null, Action<string> onResult = null)
@@ -88,7 +90,7 @@ internal sealed class PageSamples
     {
         get
         {
-            return count >= SampleLimit || clock.ElapsedMilliseconds >= SessionMilliseconds ||
+            return stopped || count >= SampleLimit || clock.ElapsedMilliseconds >= SessionMilliseconds ||
                 DateTimeOffset.UtcNow >= deadline;
         }
     }
@@ -98,12 +100,23 @@ internal sealed class PageSamples
         get
         {
             long elapsed = clock.ElapsedMilliseconds;
-            return !IsFinished && elapsed >= nextSample &&
-                (save == null || save.IsCompleted);
+            var previous = save;
+            return !IsFinished && elapsed >= Interlocked.Read(ref nextSample) &&
+                (previous == null || previous.IsCompleted);
         }
     }
 
-    internal void Defer() { nextSample = clock.ElapsedMilliseconds + 500; }
+    internal void Stop() { stopped = true; }
+
+    internal void Defer() { Interlocked.Exchange(ref nextSample, clock.ElapsedMilliseconds + 500); }
+
+    // The page worker and the fallback tile can see the same due sample.
+    private bool Reserve()
+    {
+        long due = Interlocked.Read(ref nextSample);
+        return IsDue && Interlocked.CompareExchange(ref nextSample,
+            clock.ElapsedMilliseconds + IntervalMilliseconds, due) == due;
+    }
 
     internal static void CaptureAttempt(string settings, string readId, IntPtr window,
         DateTimeOffset pressed, DateTimeOffset until, bool claudeCode = false, ClaudePane requestedPane = ClaudePane.None,
@@ -282,7 +295,7 @@ internal sealed class PageSamples
             return;
         }
 
-        nextSample = clock.ElapsedMilliseconds + IntervalMilliseconds;
+        if (!Reserve()) return;
         Bitmap image;
         try
         {
@@ -293,18 +306,32 @@ internal sealed class PageSamples
                 image.Dispose();
                 return;
             }
-            Rectangle[] expected = wordBounds == null ? null : wordBounds.Select(bounds =>
-                new Rectangle(bounds.X - crop.X, bounds.Y - crop.Y, bounds.Width, bounds.Height)).ToArray();
-            Rectangle[] sentence = sentenceBounds == null ? null : sentenceBounds.Select(bounds =>
-                new Rectangle(bounds.X - crop.X, bounds.Y - crop.Y, bounds.Width, bounds.Height)).ToArray();
-            int number = ++count;
-            save = SaveAsync(image, number, time, section + 1, playhead, word.Context != null, expected, false,
-                sentence, wordGap, sentenceOverlay != IntPtr.Zero, wordOverlay != IntPtr.Zero);
+            SavePage(image, crop, time, section, playhead, word.Context != null, wordBounds, sentenceBounds,
+                wordGap, sentenceOverlay != IntPtr.Zero, wordOverlay != IntPtr.Zero);
         }
         catch (Exception error)
         {
             ReadTiming.LogEvent(settingsFolder, "Page sample failed", error.GetType().Name);
         }
+    }
+
+    internal void CaptureTracked(Bitmap masked, Rectangle crop, DateTimeOffset time, ReplayTick tick,
+        PageLocation location)
+    {
+        if (tick == null || tick.Between || !tick.Drawn || !location.HasWord ||
+            !crop.Contains(location.Word[0]) || crop.Size != masked.Size || !Reserve()) return;
+        SavePage(new Bitmap(masked), crop, time, tick.Section, tick.Position, true, location.Word,
+            location.Sentence, null, location.HasSentence, true);
+    }
+
+    private void SavePage(Bitmap image, Rectangle crop, DateTimeOffset time, int section, double playhead,
+        bool hasCue, Rectangle[] wordBounds, Rectangle[] sentenceBounds, string gap, bool sentence, bool word)
+    {
+        Func<Rectangle, Rectangle> relative = box =>
+            new Rectangle(box.X - crop.X, box.Y - crop.Y, box.Width, box.Height);
+        save = SaveAsync(image, ++count, time, section + 1, playhead, hasCue,
+            wordBounds == null ? null : wordBounds.Select(relative).ToArray(), false,
+            sentenceBounds == null ? null : sentenceBounds.Select(relative).ToArray(), gap, sentence, word);
     }
 
     internal static Rectangle Crop(Rectangle viewport, Rectangle focus)
@@ -323,7 +350,7 @@ internal sealed class PageSamples
     internal void CaptureClaudeStrip(IntPtr window, ReaderTile tile, int section, double playhead, bool hasWordCue)
     {
         if (!IsDue || !tile.Visible || Native.GetForegroundWindow() != window) return;
-        nextSample = clock.ElapsedMilliseconds + IntervalMilliseconds;
+        if (!Reserve()) return;
         try
         {
             Rectangle word;

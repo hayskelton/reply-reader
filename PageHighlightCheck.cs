@@ -2,18 +2,177 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 
 internal static class PageHighlightCheck
 {
+    private sealed class DelayedUi : System.Threading.SynchronizationContext
+    {
+        internal readonly Queue<Action> Frames = new Queue<Action>();
+        public override void Post(System.Threading.SendOrPostCallback callback, object state)
+        {
+            Frames.Enqueue(() => callback(state));
+        }
+    }
+
     internal static int Verify(string reportPath)
     {
         var results = new List<string>();
+        Check(results, "A busy renderer uses the latest playhead and drops pending frames after stop.", () => {
+            var ui = new DelayedUi();
+            int clock = 0, painted = -1;
+            using (var frames = new HighlightFrames(ui, () => painted = clock, false))
+            {
+                for (; clock < 50; clock++) frames.Request();
+                if (ui.Frames.Count != 1) return false;
+                ui.Frames.Dequeue()();
+                if (painted != 50) return false;
+                clock++;
+                frames.Request();
+            }
+            ui.Frames.Dequeue()();
+            return painted == 50 && ui.Frames.Count == 0;
+        });
+        Check(results, "Local lookahead prepares two seconds at 2x across short sections without playing ahead.", () => {
+            var audio = new SpeechBuffer(5) { LocalTiming = new FollowAlong.LocalTimeline() };
+            for (int i = 0; i < 20; i++)
+            {
+                if (i % 4 == 0) audio.BeginSection(i / 4);
+                audio.LocalTiming.Marks.Add(new FollowAlong.TimedWord { Text = "word" + i, Start = i * .30, End = i * .30 + .29 });
+                audio.Append(new byte[14400]);
+            }
+            using (var follow = new FollowAlong(audio))
+            {
+                int section;
+                for (int i = 1; i <= 12; i++)
+                {
+                    var cue = follow.UpcomingWord(.01, 2, 0, i, out section);
+                    if (cue.Context == null || cue.Context[4] != "word" + i || section != i / 4) return false;
+                }
+                return follow.UpcomingWord(.01, 2, 0, 19, out section).Context == null &&
+                    follow.GetPageWordCue(.01, 2, 0).Context[4] == "word0" &&
+                    follow.GetPageWordCue(3.61, 2, 3).Context[4] == "word12";
+            }
+        });
+        Check(results, "Audio energy refines only anchored estimates and ignores flat audio.", () => {
+            var envelope = new VoiceEnvelope();
+            var samples = Enumerable.Repeat((short)2000, 16000).ToArray();
+            Array.Clear(samples, 160 * 54, 160 * 2);
+            envelope.Append(samples, samples.Length);
+            var gap = new ScriptGap("We saw blue gold near home.");
+            var before = gap.At("we", "saw", "near", "home", 0, 1, .53, 8, envelope);
+            var after = gap.At("we", "saw", "near", "home", 0, 1, .56, 8, envelope);
+            return before.Estimated && before.Context[4] == "blue" && after.Context[4] == "gold" &&
+                Math.Abs(after.StartSeconds - .55) < .001 && envelope.Boundary(0, .2, .4) == .2 &&
+                new VoiceEnvelope().Boundary(0, .5, 1) == .5 &&
+                !gap.At("we", "saw", "near", "town", 0, 1, .56, 8, envelope).Estimated;
+        });
+        Check(results, "Extra position mapping uses only spare time before audio arrives.", () =>
+            PageReply.CanPrepare(1199, 1200, () => false) && PageReply.CanPrepare(1700, 1200, () => true) &&
+            !PageReply.CanPrepare(1700, 1200, () => false) && !PageReply.CanPrepare(3000, 1200, () => true) &&
+            !PageReply.CanPrepare(1200, 1200, null));
         Check(results, "Native narration reads table headers and values in order, preserving figures and ignoring formatting.", CleanNarration);
         Check(results, "Narration keeps integrated link labels and action items, and skips only supporting citations.", LinkNarration);
+        Check(results, "Only a unique short gap between two exact word pairs gets estimated timing.", () => {
+            var gap = new ScriptGap("Please check red green blue before lunch.");
+            var first = gap.At("please", "check", "before", "lunch", 1, 1.9, 1.01, 4);
+            var last = gap.At("please", "check", "before", "lunch", 1, 1.9, 1.85, 4);
+            if (!first.Estimated || first.Context[4] != "red" || last.Context[4] != "blue" || first.IsSameWord(last)) return false;
+            if (gap.At("please", "check", "before", "lunch", 1, 1.2, 1.15, 4).Estimated ||
+                gap.At("please", "check", "before", "lunch", 1, 3.6, 2, 4).Estimated ||
+                gap.At("please", "check", "before", "lunch", 1, 1.9, 1.9, 4).Estimated) return false;
+            foreach (var text in new[] { "Please check red green before lunch. Please check blue gray before lunch.",
+                "Please check red. Green before lunch.", "Please check $42 today before lunch.",
+                "Please check red green before dinner.", "Please check red green gray blue black before lunch." })
+                if (new ScriptGap(text).At("please", "check", "before", "lunch", 1, 1.9, 1.3, 4).Context != null) return false;
+            return true;
+        });
+        Check(results, "Split speech cues stay on one unique printed compound and never guess amounts.", () => {
+            const string text = "Use the hotkey to open settings.";
+            var words = new PageWords(text);
+            var span = words.IndexSections(new[] { text })[0];
+            const string amount = "Use the 270 to open settings.";
+            var number = new PageWords(amount);
+            return words.FindPageWord(new[] { null, "use", "the", "hot", "key", "to", "open" }, span) == 2 &&
+                words.FindPageWord(new[] { "use", "the", "hot", "key", "to", "open", null }, span) == 2 &&
+                words.FindPageWord(new[] { "use", "the", "[unk]", "key", "to", "open", null }, span) == 2 &&
+                words.FindPageWord(new[] { "use", "the", "wrong", "key", "to", "open", null }, span) == -1 &&
+                words.FindPageWord(new[] { "use", "the", "hot", "key", "to", "close", null }, span) == -1 &&
+                number.FindPageWord(new[] { "use", "the", "[unk]", "seven", "to", "open", null },
+                    number.IndexSections(new[] { amount })[0]) == -1;
+        });
+        Check(results, "Native lookahead handles revised cues and rejects stale or ambiguous positions.", () => {
+            const string line = "The red kite passes the blue kite.";
+            var words = new PageWords(line);
+            var span = words.IndexSections(new[] { line })[0];
+            var sentence = new[] { new System.Drawing.Rectangle(20, 20, 300, 18) };
+            var boxes = Enumerable.Range(0, 7).Select(i => new[] {
+                new System.Drawing.Rectangle(20 + i * 40, 20, 36, 18) }).ToArray();
+            var map = new NativeWordFrame(words, 0, span, 0, boxes, sentence, 500);
+            var cue = new[] { "the", "blue", "kite" };
+            const string repeated = "The first kite was red. The first boat was red.";
+            var duplicate = new PageWords(repeated);
+            var repeatedSpan = duplicate.IndexSections(new[] { repeated })[0];
+            if (duplicate.FindPageWord(new[] { "the", "first", "[unk]", "was", "red" }, repeatedSpan) != -1)
+                return false;
+            return map.Locate(0, cue, 540).Word[0] == boxes[5][0] &&
+                map.Locate(0, new[] { "passes", "the", "blue" }, 555).Word[0] == boxes[4][0] &&
+                !map.Locate(0, new[] { null, "kite", null }, 560).HasWord &&
+                !map.Locate(0, new[] { "one", "blue", "two" }, 570).HasWord &&
+                map.Locate(0, new[] { "kite", "passes", "[unk]", "blue", "kite" }, 570).Word[0] == boxes[4][0] &&
+                !map.Locate(0, new[] { "passes", "[unk]", "blue" }, 570).HasWord &&
+                !map.Locate(1, cue, 550).HasWord && !map.Locate(0, cue, 681).HasWord &&
+                !map.Locate(0, null, 530).HasWord;
+        });
         Check(results, "Chrome cues map to the original browser passage across sections.", ChromeWordMapCheck.Verify);
+        Check(results, "Only complete unique phrases can prepare a differently rendered turn.", () => {
+            const string line = "The harbor lights faded";
+            var page = new PageWords("Toolbar " + line + " Footer");
+            return page.UniqueSections(new[] { line, "different closing words" })[0].HasWords &&
+                !page.UniqueSections(new[] { line, line })[0].HasWords &&
+                !new PageWords(line + " " + line).UniqueSections(new[] { line })[0].HasWords &&
+                !page.UniqueSections(new[] { "harbor lights" })[0].HasWords &&
+                !new PageWords("Balance was -500 points").UniqueSections(new[] { "Balance was +500 points" })[0].HasWords;
+        });
+        Check(results, "A unique spoken phrase can recover a native word in a differently rendered paragraph.", () => {
+            const string script = "The amber sails crossed the harbor as the afternoon breeze reached shore.";
+            var speech = new PageWords(script);
+            var span = speech.IndexSections(new[] { script })[0];
+            var page = new PageWords(script.Replace("harbor as", "harbor toolbar as"));
+            var cue = new[] { "the", "afternoon", "breeze", "reached", "shore" };
+            int index = page.FindAnchoredWord(cue, speech, span);
+            var layout = new PageReply.Layout { Words = page, Spoken = speech, SpokenSections = new[] { span },
+                Sections = page.UniqueSections(new[] { script }) };
+            if (!page.LayoutSpans(layout.Sections, true).Any(s => s.Start <= index && index < s.End)) return false;
+            var box = new[] { new System.Drawing.Rectangle(10, 20, 30, 12) };
+            layout.Positions[index] = new PageLocation { Word = box, Sentence = box };
+            bool unresolved;
+            var hit = layout.Lookup(0, cue, out unresolved);
+            if (unresolved || !hit.HasWord || hit.HasSentence ||
+                layout.Lookup(0, new[] { "only", "breeze", "matches" }, out unresolved).HasWord) return false;
+            var repeated = new PageWords(script + " " + script);
+            const string signed = "The variance was -500 points today";
+            var numeric = new PageWords(signed);
+            return index >= 0 && page.At(index).Value == "breeze" &&
+                !page.IndexSections(new[] { script })[0].HasWords &&
+                repeated.FindAnchoredWord(cue, speech, span) < 0 &&
+                page.FindAnchoredWord(cue, repeated, span) < 0 &&
+                new PageWords(signed.Replace("-500", "+500")).FindAnchoredWord(
+                    new[] { "was", "500", "points" }, numeric, numeric.IndexSections(new[] { signed })[0]) < 0 &&
+                page.FindAnchoredWord(new[] { "only", "breeze", "matches" }, speech, span) < 0;
+        });
+        Check(results, "A visual proof bridges delayed validation at 2x but rejects reflow, blank and stale frames.", TrackingChecks.Visual);
+        Check(results, "Replay clips retain only verified lines, encrypt, reopen offline and expire after 30 days.", TrackingChecks.Replay);
+        Check(results, "Ordered local cues cross added display labels only for a complete, unambiguous reply.", TrackingChecks.DisplayLabels);
+        Check(results, "Hazel sample timings reject corrupt maps and track repeated words through chunk and section boundaries.", TrackingChecks.Hazel);
+        Check(results, "A tinted letter interior counts with its marker while a separate neighboring marker stays ambiguous.", TrackingChecks.MarkerInterior);
+        Check(results, "Replay timing accounts for delays and excludes pauses and seeks.", TrackingChecks.ReplayScoreCheck);
+        Check(results, "Offline OCR on encrypted frames detects correct, adjacent and missing markers independently of the reported box.", TrackingChecks.ReplayPixels);
+        Check(results, "Predictive scheduling prioritizes live and future positions without guessing or reverse scroll.", TrackingChecks.Predict);
         Check(results, "OCR maps visible words across viewports without guessing.", ScreenshotWordMapCheck.Verify);
         Check(results, "Screenshot tracking preserves word-only native hits and short speech gaps.", ScreenshotWordMapCheck.Playback);
+        Check(results, "Page markers use physical pixels and restore the calling thread's DPI context.", PhysicalPageMarker);
         Check(results, "A quoted user message outside the assistant reply is excluded from its screenshot.", () => {
             var view = new System.Drawing.Rectangle(50, 100, 600, 500);
             var group = new Rect(50, -400, 600, 1800); // Chromium can flatten several turns into this group.
@@ -92,6 +251,22 @@ internal static class PageHighlightCheck
             return cut == new System.Drawing.Rectangle(0, 60, 800, 240) &&
                 Native.LargestUncovered(area, area).IsEmpty &&
                 Native.LargestUncovered(area, new System.Drawing.Rectangle(800, 0, 10, 20)) == area;
+        });
+        Check(results, "A blank area cannot verify that a page highlight is missing.", () => {
+            using (var image = new System.Drawing.Bitmap(100, 28))
+            using (var graphics = System.Drawing.Graphics.FromImage(image))
+            {
+                var box = new System.Drawing.Rectangle(68, 4, 22, 20);
+                var expected = new[] { box };
+                graphics.Clear(System.Drawing.Color.White);
+                if (PageSampleCheck.Compare(image, expected, true) != PageSampleResult.Unverified) return false;
+                graphics.FillRectangle(System.Drawing.Brushes.Black, box);
+                if (PageSampleCheck.Compare(image, expected, true) != PageSampleResult.Unverified ||
+                    PageSampleCheck.SentenceCheck(image, expected) != "unknown") return false;
+                graphics.FillRectangle(System.Drawing.Brushes.White, 74, 11, 10, 6);
+                return PageSampleCheck.Compare(image, expected, true) == PageSampleResult.Missing &&
+                    PageSampleCheck.SentenceCheck(image, expected) == "missing";
+            }
         });
         Check(results, "Claude Code strip checks distinguish a matching, missing, or misplaced highlight.", () => {
             using (var image = new System.Drawing.Bitmap(100, 28))
@@ -191,6 +366,36 @@ internal static class PageHighlightCheck
         return results.Exists(result => result.StartsWith("FAIL", StringComparison.Ordinal)) ? 1 : 0;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect { internal int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] private static extern IntPtr GetWindowDpiAwarenessContext(IntPtr window);
+    [DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] private static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
+
+    private static bool PhysicalPageMarker()
+    {
+        var original = GetThreadDpiAwarenessContext();
+        System.Drawing.Rectangle[] screens;
+        using (Native.PhysicalPixelScope.Enter())
+            screens = System.Windows.Forms.Screen.AllScreens.Select(screen => screen.Bounds).ToArray();
+        using (var marker = new PageHighlight(word: true))
+            foreach (var screen in screens)
+            {
+                var expected = new System.Drawing.Rectangle(screen.Left + 123, screen.Top + 164, 72, 16);
+                marker.Place(new[] { expected });
+                if (marker.Visible || GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(marker.Handle)) != 2 ||
+                    !AreDpiAwarenessContextsEqual(original, GetThreadDpiAwarenessContext())) return false;
+                WindowRect bounds;
+                using (Native.PhysicalPixelScope.Enter())
+                    if (!GetWindowRect(marker.Handle, out bounds)) return false;
+                if (System.Drawing.Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom) != expected)
+                    return false;
+            }
+        return screens.Length != 0;
+    }
+
     private static void Check(List<string> results, string name, Func<bool> test)
     {
         results.Add((test() ? "PASS: " : "FAIL: ") + name);
@@ -233,6 +438,21 @@ internal static class PageHighlightCheck
         };
         foreach (var example in examples)
             if (string.Join("\n", ReadingSections.Split(example[0], true)) != example[1]) return false;
+        const string table = "| Status | Explanation | Evidence |\r\n|---|---|---|\r\n" +
+            "| Ready | Finished after reviewing [the summary](D:/summary.md) today. [May quote](D:/quote.md) · " +
+            "[December production plan](D:/plan.md) | [Source packet](D:/evidence.md) |";
+        if (!ReadingSections.Split(table, true).SequenceEqual(new[] {
+            "Status Explanation Evidence", "Ready Finished after reviewing the summary today. Source packet"
+        })) return false;
+        string inlineAtStop = ReadingSections.Split(table.Replace(") today.", ")."), true).Last();
+        if (!inlineAtStop.Contains("the summary") || inlineAtStop.Contains("May quote") ||
+            inlineAtStop.Contains("December production plan")) return false;
+        string indexedTable = ReadingSections.MaskRenderedMarkers(table);
+        if (indexedTable.Length != table.Length || indexedTable.Contains("May quote") ||
+            indexedTable.Contains("December production plan") ||
+            indexedTable.IndexOf("Source packet", StringComparison.Ordinal) != table.IndexOf("Source packet", StringComparison.Ordinal) ||
+            !ReadingSections.Split(table, false).Last().Contains("May quote") ||
+            !ReadingSections.MaskRenderedMarkers(table, true).Contains("May quote")) return false;
         if (string.Join(" ", ReadingSections.Split(report, false)) != "Windows and Chrome test results") return false;
         const string wrapped = "Complete. Windows and Chrome\ntest results";
         var wrap = new[] { Tuple.Create(10, wrapped.Length - 10) };

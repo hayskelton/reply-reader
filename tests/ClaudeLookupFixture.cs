@@ -88,6 +88,7 @@ public sealed class ClaudeFixtureNode : IRawElementProviderFragmentRoot, ITextPr
 
     internal string LocalRole;
     internal string ClassName = "";
+    internal string AutomationId = "";
     internal string Content = "";
     internal bool Offscreen;
     internal bool Enabled = true;
@@ -95,6 +96,7 @@ public sealed class ClaudeFixtureNode : IRawElementProviderFragmentRoot, ITextPr
     internal bool ReturnsParentRange;
     internal bool HiddenText;
     internal bool SelectedText;
+    internal bool Password;
     internal bool Inline;
     internal IntPtr Window;
 
@@ -163,7 +165,9 @@ public sealed class ClaudeFixtureNode : IRawElementProviderFragmentRoot, ITextPr
         if (propertyId == AutomationElement.NameProperty.Id) return name;
         if (propertyId == AutomationElement.LocalizedControlTypeProperty.Id) return LocalRole ?? type.LocalizedControlType;
         if (propertyId == AutomationElement.ClassNameProperty.Id) return ClassName;
+        if (propertyId == AutomationElement.AutomationIdProperty.Id) return AutomationId;
         if (propertyId == AutomationElement.IsOffscreenProperty.Id) return Offscreen;
+        if (propertyId == AutomationElement.IsPasswordProperty.Id) return Password;
         if (propertyId == AutomationElement.IsEnabledProperty.Id) return Enabled;
         if (propertyId == AutomationElement.IsControlElementProperty.Id ||
             propertyId == AutomationElement.IsContentElementProperty.Id) return true;
@@ -177,7 +181,7 @@ public sealed class ClaudeFixtureNode : IRawElementProviderFragmentRoot, ITextPr
         return null;
     }
 
-    public Rect BoundingRectangle { get { return Offscreen ? Rect.Empty : new Rect(0, 0, 320, 200); } }
+    public Rect BoundingRectangle { get { return Offscreen ? Rect.Empty : new Rect(0, 0, 1920, 200); } }
     public IRawElementProviderFragmentRoot FragmentRoot
     {
         get { return parent == null ? this : parent.FragmentRoot; }
@@ -287,7 +291,11 @@ public sealed class ClaudeFixtureRange : ITextRangeProvider
     }
     public IRawElementProviderSimple GetEnclosingElement() { return node.EnclosingNode(start, end); }
     public IRawElementProviderSimple[] GetChildren() { return new IRawElementProviderSimple[0]; }
-    public double[] GetBoundingRectangles() { return new double[0]; }
+    public double[] GetBoundingRectangles()
+    {
+        if (end <= start) return new double[0];
+        return new double[] { start * 2, 20, (end - start) * 2, 18 };
+    }
     public object GetAttributeValue(int attributeId)
     {
         if (attributeId != TextPattern.IsHiddenAttribute.Id) return AutomationElement.NotSupported;
@@ -301,10 +309,24 @@ public sealed class ClaudeFixtureRange : ITextRangeProvider
         var span = node.FirstHidden(start, end);
         return span == null ? null : new ClaudeFixtureRange(node, text, span.Item1, span.Item2);
     }
-    public ITextRangeProvider FindText(string value, bool backward, bool ignoreCase) { throw new NotSupportedException(); }
+    public ITextRangeProvider FindText(string value, bool backward, bool ignoreCase)
+    {
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string part = GetText(-1);
+        int at = backward ? part.LastIndexOf(value, comparison) : part.IndexOf(value, comparison);
+        return at < 0 ? null : new ClaudeFixtureRange(node, text, start + at, start + at + value.Length);
+    }
     public void ExpandToEnclosingUnit(TextUnit unit) { throw new NotSupportedException(); }
     public int Move(TextUnit unit, int count) { throw new NotSupportedException(); }
-    public int MoveEndpointByUnit(TextPatternRangeEndpoint endpoint, TextUnit unit, int count) { throw new NotSupportedException(); }
+    public int MoveEndpointByUnit(TextPatternRangeEndpoint endpoint, TextUnit unit, int count)
+    {
+        if (unit != TextUnit.Character) throw new NotSupportedException();
+        int old = Offset(endpoint);
+        int at = Math.Max(0, Math.Min(text.Length, old + count));
+        if (endpoint == TextPatternRangeEndpoint.Start) { start = at; end = Math.Max(end, start); }
+        else { end = at; start = Math.Min(start, end); }
+        return at - old;
+    }
     public void Select() { throw new NotSupportedException(); }
     public void AddToSelection() { throw new NotSupportedException(); }
     public void RemoveFromSelection() { throw new NotSupportedException(); }

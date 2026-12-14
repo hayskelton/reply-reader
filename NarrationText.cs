@@ -35,7 +35,8 @@ internal static class NarrationText
     }
 
     // Alternating original lines and line breaks. The predicates are indexed by logical row.
-    internal static string[] ProjectLines(string text, bool keepFences, out bool[] tableRows)
+    internal static string[] ProjectLines(string text, bool keepFences, out bool[] tableRows,
+        bool filterTableCitations = false)
     {
         string[] lines = LineBreak.Split(Ellipsis.Replace(text ?? "", Blank));
         tableRows = new bool[(lines.Length + 1) / 2];
@@ -59,7 +60,7 @@ internal static class NarrationText
             for (int n = i; n <= last; n += 2)
             {
                 tableRows[n / 2] = true;
-                lines[n] = MaskRow(lines[n], boxed ? '│' : delimiter, columnLimit);
+                lines[n] = MaskRow(lines[n], boxed ? '│' : delimiter, columnLimit, filterTableCitations);
             }
             i = last;
         }
@@ -80,10 +81,10 @@ internal static class NarrationText
         return line.Length >= 2 && line[0] == '|' && line[line.Length - 1] == '|' && !Escaped(line, line.Length - 1);
     }
 
-    private static string MaskRow(string line, char delimiter, int columnLimit)
+    private static string MaskRow(string original, char delimiter, int columnLimit, bool filterCitations)
     {
-        if (!HasWords(line)) return new string(' ', line.Length);
-        line = ActiveReply.MaskMarkdownLinkTargets(line);
+        if (!HasWords(original)) return new string(' ', original.Length);
+        string line = ActiveReply.MaskMarkdownLinkTargets(original);
         char[] projected = line.ToCharArray();
         int first = 0, column = 0;
         while (first < line.Length && char.IsWhiteSpace(line[first])) first++;
@@ -108,8 +109,21 @@ internal static class NarrationText
         // Preserve meaningful signs and punctuation in authored values, including
         // accounting negatives. Blank empty-cell decoration and paired style markers.
         string[] cells = new string(projected).Split('\t');
+        bool hasLinkMarkup = filterCitations && original.IndexOf('[') >= 0;
+        int offset = 0;
         for (int i = 0; i < cells.Length; i++)
         {
+            if (hasLinkMarkup && HasWords(cells[i]))
+            {
+                // Apply the prose rules within each cell. A link with a cell of
+                // its own is a table value, even when the previous cell ends a sentence.
+                var anchors = ActiveReply.MarkdownLink.Matches(original.Substring(offset, cells[i].Length))
+                    .Cast<Match>().Select(match => match.Groups[1])
+                    .Where(label => HasWords(cells[i].Substring(label.Index, label.Length)))
+                    .Select(label => Tuple.Create(label.Index, label.Length)).ToArray();
+                cells[i] = NarrationLinks.Mask(cells[i], anchors, keepStandaloneLinks: true);
+            }
+            offset += cells[i].Length + 1;
             cells[i] = InlineHtml.Replace(cells[i], match => {
                 if (match.Groups["code"].Success) return match.Value;
                 if (!match.Groups["entity"].Success) return Blank(match);

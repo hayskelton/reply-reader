@@ -7,22 +7,6 @@ internal sealed partial class ReplyReader
     private double bookmarkSeconds;
     private int bookmarkWord = -1;
 
-    private void SkipDesktopSeconds(int wallSeconds)
-    {
-        if (activeRun == null || followAudio == null || (wallSeconds != -10 && wallSeconds != 10)) return;
-        if (chromeRequest != null)
-        {
-            SkipChromeRead(wallSeconds);
-            return;
-        }
-        double? position = playback.ListenerSeconds;
-        double buffered = followAudio.BufferedSeconds;
-        if (!position.HasValue || buffered <= 0) return;
-        double target = position.Value + wallSeconds * playback.Speed;
-        double lastSample = Math.Max(0, buffered - 1.0 / SpeechAudio.SampleRate);
-        playback.SeekBuffered(Math.Max(0, Math.Min(target, lastSample)), preservePause: true);
-    }
-
     private int? RemainingPlaybackSeconds(out bool estimated)
     {
         bool complete = followAudio != null && followAudio.IsComplete;

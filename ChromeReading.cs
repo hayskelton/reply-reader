@@ -34,7 +34,7 @@ internal sealed partial class ReplyReader
             (session, offset) => ui.Post(ignored => SeekChromeRead(session, offset), null),
             () => ui.Post(ignored => ChromeTargetChanged(), null),
             id => ui.Post(ignored => FailChromeToolbarRead(id), null),
-            (session, action, rate) => ui.Post(ignored => ControlChromeRead(session, action, rate), null), speech.Voice);
+            (session, action, rate) => ui.Post(ignored => ControlChromeRead(session, action, rate), null), VoiceId);
         PublishDesktopPlayerVisibility();
     }
 
@@ -52,6 +52,7 @@ internal sealed partial class ReplyReader
 
     private string ReadTargetTitle()
     {
+        if (selectionRun != null && selectionRun == activeRun) return "Selected text";
         if (chromeRequest != null && targetState == ReadTargetState.Reading) return ChromeTargetTitle(chromeRequest.Source);
         if (displayedChromeTarget != null) return ChromeTargetTitle(displayedChromeTarget.Source);
         if (displayedTarget == null) return null;
@@ -169,8 +170,6 @@ internal sealed partial class ReplyReader
                 return;
             }
             trigger = pendingChromeTrigger;
-            pendingChromeRead = pendingChromeTrigger = null;
-            pendingChromeWindow = IntPtr.Zero;
         }
         BeginChromeRead(request, request.Offset, trigger);
     }
@@ -188,28 +187,53 @@ internal sealed partial class ReplyReader
         }
     }
 
+    private ChromePlaybackTiming ResetChromePlayback(ChromeReadRequest request)
+    {
+        // An unbuffered seek and a pending toolbar read already have a voice.
+        // Going idle here would apply a queued provider to the current text.
+        bool seeking = chromeRequest != null && chromeRequest.Session == request.Session;
+        bool opening = request.RequestId != null && request.RequestId == pendingChromeRead;
+        if (opening)
+        {
+            pendingChromeRead = pendingChromeTrigger = null;
+            pendingChromeWindow = IntPtr.Zero;
+        }
+        var timing = seeking ? chromeTiming : null;
+        if (seeking) chromeRequest = null; // Preserve this connection across ClearFollowAlong.
+        CancelTargetPreview();
+        CancelPlayback(ReadReason.Superseded);
+        if (seeking || opening) ClearFollowAlong();
+        else SetActivity("Ready to read", false);
+        return timing;
+    }
+
     private async void BeginChromeRead(ChromeReadRequest request, int offset, string trigger = "chrome-seek",
         bool startPaused = false)
     {
-        if (closing || !chromeBridge.IsActive(request.Session)) return;
-        if (offset < 0 || offset >= request.Text.Length) return;
+        if (closing) return;
+        if (!chromeBridge.IsActive(request.Session) || offset < 0 || offset >= request.Text.Length)
+        {
+            FailChromeToolbarRead(request.RequestId);
+            return;
+        }
         // Establish table boundaries before a seek slices away the header.
         string passage = offset == 0 ? request.Text : NarrationText.Mask(request.Text).Substring(offset);
         var sections = ChromeWordMap.Sections(passage);
         if (sections.Count == 0)
         {
+            if (chromeRequest != null && chromeRequest.Session == request.Session) return;
             chromeBridge.Status(request.Session, "error", "There is no readable text here.");
             chromeBridge.Finish(request.Session);
+            FailChromeToolbarRead(request.RequestId);
             return;
         }
 
-        // A seek to unbuffered text starts a new speech stream on the same browser connection.
-        // Detach that connection before cancelling the superseded playback.
-        var timing = chromeRequest == request ? chromeTiming : null;
-        if (chromeRequest != null && chromeRequest.Session == request.Session) chromeRequest = null;
-        CancelTargetPreview();
-        StopRead(ReadReason.Superseded);
-        if (!chromeBridge.IsActive(request.Session)) return;
+        var timing = ResetChromePlayback(request);
+        if (!chromeBridge.IsActive(request.Session))
+        {
+            if (reading) SetActivity("Ready to read", false);
+            return;
+        }
         var run = new ReadRun(SettingsFolder);
         activeRun = run;
         chromeRequest = request;
@@ -243,30 +267,13 @@ internal sealed partial class ReplyReader
                 break;
             case "skipBack":
             case "skipForward":
-                SkipChromeRead(action == "skipForward" ? 10 : -10);
+                MoveSection(action == "skipForward" ? 1 : -1, "chrome");
                 break;
             case "setSpeed":
                 if (newRate != rate) SetRate(newRate, "chrome");
                 break;
         }
         PublishChromeStatus(true);
-    }
-
-    private void SkipChromeRead(int wallSeconds)
-    {
-        if (followAudio == null || chromeTiming == null) return;
-        double target = (playback.ListenerSeconds ?? playback.PlayedSeconds) + wallSeconds * playback.Speed;
-        if (chromeBaseOffset == 0) target = Math.Max(0, target);
-        if (followAudio.IsComplete)
-            target = Math.Min(target, Math.Max(0, followAudio.BufferedSeconds - 1.0 / SpeechAudio.SampleRate));
-        if (playback.SeekBuffered(target, preservePause: true))
-        {
-            PublishChromeCue(-1, -1, -1, -1);
-            return;
-        }
-        int offset = chromeTiming.OffsetAt(target);
-        if (offset >= 0 && (target < 0 || offset != chromeBaseOffset))
-            BeginChromeRead(chromeRequest, offset, "chrome-skip", playback.IsPaused);
     }
 
     private void PublishChromeStatus(bool force)
@@ -278,7 +285,7 @@ internal sealed partial class ReplyReader
         double speed = ReaderPanel.PlaybackSpeed(rate);
         bool estimated;
         int? remaining = RemainingPlaybackSeconds(out estimated);
-        string state = activity == "Paused" ? "paused" : activity == PlaybackTransport.ReadingActivity ? "reading" : "preparing";
+        string state = activity == "Paused" ? "paused" : activity == SpeechAudio.Playing ? "reading" : "preparing";
         chromeBridge.Status(chromeRequest.Session, state, null, speed, remaining, estimated);
     }
 
@@ -302,7 +309,7 @@ internal sealed partial class ReplyReader
 
     private void RefreshChromeHighlight()
     {
-        if (followMode != FollowMode.Page || followAlong == null || activity != PlaybackTransport.ReadingActivity)
+        if (followMode != FollowMode.Page || followAlong == null || activity != SpeechAudio.Playing)
         {
             PublishChromeCue(-1, -1, -1, -1);
             return;

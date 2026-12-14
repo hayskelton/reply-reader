@@ -162,6 +162,14 @@ async function run({context,worker,pollWorker,selectNode,sameText,gmail,groups})
         assert.equal(await followSwitch.getAttribute('aria-pressed'),'true');
         await button('Voice').click();
         await toolbar.getByText('Voice: Verse',{exact:true}).waitFor({state:'visible'});
+        for (const label of ['Piper','Hazel','Willow','Ivy','V'+'x'.repeat(127)]) {
+            await emit({type:'status',session,state:'reading',speed:2,remainingSeconds:60,voice:label.toLowerCase()});
+            const name = toolbar.getByText('Voice: '+label,{exact:true});
+            await name.waitFor({state:'visible'});
+            assert.ok(await name.evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+                'The configured voice name must fit the Chrome panel.');
+        }
+        await status('reading',2,60);
         await page.keyboard.press('Escape');
         await button('Settings').click();
         const follow = toolbar.getByRole('checkbox',{name:'Follow on page'});
@@ -198,8 +206,8 @@ async function run({context,worker,pollWorker,selectNode,sameText,gmail,groups})
         await control(button('Resume'),'resume');
         await status('reading',2,55);
         await button('Pause').hover();
-        await control(button('Back 10 seconds'),'skipBack');
-        await control(button('Forward 10 seconds'),'skipForward');
+        await control(button('Previous section'),'skipBack');
+        await control(button('Next section'),'skipForward');
         await button('Reading speed').click();
         const speedOption = page.getByRole('menuitemradio',{name:'2.5×',exact:true});
         await control(speedOption,'setSpeed',2.5);

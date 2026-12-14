@@ -58,7 +58,8 @@ internal static class ReadingSections
         var sections = new List<string>();
         var paragraph = new List<string>();
         bool[] tableRows;
-        string[] projected = NarrationText.ProjectLines(HiddenMarkup.Replace(text, ""), markdown, out tableRows);
+        string[] projected = NarrationText.ProjectLines(HiddenMarkup.Replace(text, ""), markdown, out tableRows,
+            filterTableCitations: markdown);
         string[] lines = projected.Where((line, index) => index % 2 == 0).ToArray();
         ShapeLinks(lines, tableRows, markdown, !markdown);
 
@@ -177,7 +178,7 @@ internal static class ReadingSections
     internal static string MaskRenderedMarkers(string rendered, bool selected = false)
     {
         bool[] tableRows;
-        var lines = NarrationText.ProjectLines(rendered, false, out tableRows);
+        var lines = NarrationText.ProjectLines(rendered, false, out tableRows, filterTableCitations: !selected);
         var content = lines.Where((line, index) => index % 2 == 0).ToArray();
         ShapeLinks(content, tableRows, !selected, selected, preserveOffsets: true);
         for (int index = 0; index < lines.Length; index += 2)

@@ -23,7 +23,36 @@ internal static class PageSampleCheck
         bool[] tint = WordTintPixels(image, frame, out pagePixels);
         if (pagePixels < tint.Length / 3) return PageSampleResult.Unverified;
 
-        return CompareHighlights(FindHighlights(tint, frame.Width, frame.Height), wordAreas);
+        var result = CompareHighlights(FindHighlights(tint, frame.Width, frame.Height), wordAreas);
+        return result == PageSampleResult.Missing && wordAreas.All(area => IsUniform(image, area)) ?
+            PageSampleResult.Unverified : result;
+    }
+
+    // OCR rectangles hug the glyphs. Browser accessibility rectangles include
+    // the full line height. Require a single word center under a single marker.
+    internal static PageSampleResult CompareOcr(Bitmap image, Rectangle[] expected, OcrPageWord[] words)
+    {
+        if (expected == null || expected.Length != 1) return PageSampleResult.Unverified;
+        var frame = new Rectangle(Point.Empty, image.Size);
+        var word = expected[0];
+        if (word.Width < 3 || word.Height < 5 || !frame.Contains(word)) return PageSampleResult.Unverified;
+        int pagePixels;
+        var mask = WordTintPixels(image, frame, out pagePixels);
+        if (pagePixels < mask.Length / 3) return PageSampleResult.Unverified;
+        var highlights = FindHighlights(mask, frame.Width, frame.Height);
+        if (highlights.Count == 0)
+            return IsUniform(image, word) ? PageSampleResult.Unverified : PageSampleResult.Missing;
+        if (highlights.Count != 1) return PageSampleResult.Unverified;
+        var marker = highlights[0];
+        if (!word.IntersectsWith(marker)) return PageSampleResult.WrongWord;
+        var overlap = Rectangle.Intersect(marker, word);
+        if (!marker.Contains(word.Left + word.Width / 2, word.Top + word.Height / 2) ||
+            overlap.Width < word.Width * .65 || overlap.Height < word.Height * .65 ||
+            marker.Width > word.Width * 1.65 + 4 || marker.Height > word.Height * 2.6 + 2)
+            return PageSampleResult.Unverified;
+        int centers = words.Count(w => marker.Contains(w.Bounds.Left + w.Bounds.Width / 2,
+            w.Bounds.Top + w.Bounds.Height / 2));
+        return centers == 1 ? PageSampleResult.Matched : PageSampleResult.Unverified;
     }
 
     // Whether the sentence tint is on screen where the reader placed it: "shown", "partial",
@@ -65,7 +94,18 @@ internal static class PageSampleCheck
         finally { image.UnlockBits(data); }
         if (total < 36) return "unknown";
         double share = tinted / (double)total;
-        return share >= 0.6 ? "shown" : share <= 0.1 ? "missing" : "partial";
+        if (share >= 0.6) return "shown";
+        if (share > 0.1) return "partial";
+        return areas.All(area => IsUniform(image, area)) ? "unknown" : "missing";
+    }
+
+    private static bool IsUniform(Bitmap image, Rectangle area)
+    {
+        Color first = image.GetPixel(area.Left, area.Top);
+        for (int y = area.Top; y < area.Bottom; y++)
+            for (int x = area.Left; x < area.Right; x++)
+                if (image.GetPixel(x, y) != first) return false;
+        return true;
     }
 
     internal static PageSampleResult CompareStrip(Bitmap image, Rectangle[] expected, bool hasWordCue)
@@ -168,6 +208,10 @@ internal static class PageSampleCheck
                 count >= 18 && count >= bounds.Width * bounds.Height * 0.45)
                 highlights.Add(bounds);
         }
+        // Anti-aliased glyph edges can isolate a tinted counter (e.g. the
+        // hole in "o") entirely inside the same marker. Never join neighbors.
+        if (highlights.Count > 1 && highlights.All(part => highlights[0].Contains(part)))
+            highlights.RemoveRange(1, highlights.Count - 1);
         return highlights;
     }
 

@@ -10,7 +10,7 @@ internal enum ReadTargetState { Checking, Ready, NoChat, NoReply, Unverified, Re
 // Saved: the reply comes from the chat's saved history because the page could not confirm it.
 // Earlier: it is the newest completed reply, but a later turn is still running or was interrupted.
 internal enum ReadNote { None, Saved, Earlier }
-internal enum TileGlyph { None, Play, Pause, Stop, Previous, Next, SkipBack, SkipForward, More, Minus, Plus, Close, Pin }
+internal enum TileGlyph { None, Play, Pause, Stop, Previous, Next, More, Minus, Plus, Close, Pin }
 
 // The desktop player keeps transport and source in fixed positions as its extras open.
 internal sealed class ReaderTile : Form
@@ -110,7 +110,7 @@ internal sealed class ReaderTile : Form
 
     internal ReaderTile(Action read, Action stop, Action<int> moveSection, Action<int> changePace,
         bool restorePlacement = true, Action<FollowMode> changeFollowMode = null,
-        Func<int[]> progress = null, Action readOther = null, Action<int> skipSeconds = null,
+        Func<int[]> progress = null, Action readOther = null,
         Func<string> remainingTime = null, Action bookmark = null, Func<string> bookmarkLabel = null, Action clearBookmark = null,
         Action<ClaudePane> pickPane = null)
     {
@@ -147,12 +147,9 @@ internal sealed class ReaderTile : Form
         vertical.Click += (sender, args) => SetVertical(!IsVertical);
         tileMenu.Opening += (sender, args) => vertical.Checked = IsVertical;
         tileMenu.Items.Add(vertical);
-        if (skipSeconds != null)
-        {
-            tileMenu.Items.Add(new ToolStripSeparator());
-            tileMenu.Items.Add("Previous section", null, (sender, args) => moveSection(-1));
-            tileMenu.Items.Add("Next section", null, (sender, args) => moveSection(1));
-        }
+        tileMenu.Items.Add(new ToolStripSeparator());
+        tileMenu.Items.Add("Previous section", null, (sender, args) => moveSection(-1));
+        tileMenu.Items.Add("Next section", null, (sender, args) => moveSection(1));
         if (bookmark != null && bookmarkLabel != null)
         {
             var mark = tileMenu.Items.Add("Bookmark position", null, (sender, args) => bookmark());
@@ -175,10 +172,10 @@ internal sealed class ReaderTile : Form
         readButton.BackColor = Color.FromArgb(241, 240, 252);
         readButton.HoverColor = Color.FromArgb(226, 225, 250);
         AddIcon(TileGlyph.Stop, "Stop", 49, 13, 32, 32, new Rectangle(26, 84, 32, 28), stop, "Stop reading").ActivateOnPress = true;
-        secondaryControls.Add(AddIcon(skipSeconds == null ? TileGlyph.Previous : TileGlyph.SkipBack, "Prev", 15, 59, 32, 30, new Rectangle(9, VerticalHeight, 31, 29),
-            () => { if (skipSeconds == null) moveSection(-1); else skipSeconds(-10); }, skipSeconds == null ? "Previous section" : "Back ten seconds"));
-        secondaryControls.Add(AddIcon(skipSeconds == null ? TileGlyph.Next : TileGlyph.SkipForward, "Next", 50, 59, 32, 30, new Rectangle(44, VerticalHeight, 31, 29),
-            () => { if (skipSeconds == null) moveSection(1); else skipSeconds(10); }, skipSeconds == null ? "Next section" : "Forward ten seconds"));
+        secondaryControls.Add(AddIcon(TileGlyph.Previous, "Prev", 15, 59, 32, 30, new Rectangle(9, VerticalHeight, 31, 29),
+            () => moveSection(-1), "Previous section"));
+        secondaryControls.Add(AddIcon(TileGlyph.Next, "Next", 50, 59, 32, 30, new Rectangle(44, VerticalHeight, 31, 29),
+            () => moveSection(1), "Next section"));
         secondaryControls.Add(AddIcon(TileGlyph.Minus, "−", 105, 59, 28, 30, new Rectangle(9, VerticalHeight + 56, 31, 28), () => changePace(-1), "Slower"));
         paceLabel = new Label {
             ForeColor = TextInk, Font = buttonFont, TextAlign = ContentAlignment.MiddleCenter,
@@ -288,7 +285,7 @@ internal sealed class ReaderTile : Form
         paceLabel.Text = ReaderPanel.PaceLabels[ReaderPanel.PaceIndex(rate)];
         bool idle = activity == "Ready to read" || activity == "Needs attention";
         bool preparingPlayback = activity == "Preparing playback";
-        string action = activity == PlaybackTransport.ReadingActivity || preparingPlayback ? "Pause" : activity == "Paused" ? "Resume" : "Read";
+        string action = activity == SpeechAudio.Playing || preparingPlayback ? "Pause" : activity == "Paused" ? "Resume" : "Read";
         readButton.AccessibleDescription = action + " the current passage (Ctrl+Shift+F9)";
         if (readButton.Text != action)
         {
@@ -398,7 +395,7 @@ internal sealed class ReaderTile : Form
             dotColor = statusColor = WarningInk;
         }
         else if (activity == "Paused") statusText = "Paused";
-        else if (activity == PlaybackTransport.ReadingActivity)
+        else if (activity == SpeechAudio.Playing)
         {
             statusText = "Reading";
             dotColor = ReadyInk;
@@ -915,12 +912,12 @@ internal sealed class ReaderTile : Form
     {
         int[] progress = state == 0 || state == 1 ? new[] { 2, 8 } : null;
         var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false, null, () => progress,
-            skipSeconds: seconds => { }, remainingTime: () => state == 1 ? "0:37" : "1:09");
+            remainingTime: () => state == 1 ? "0:37" : "1:09");
         tile.SetVertical(vertical);
         tile.SetFollowMode(FollowMode.Page);
         tile.SetReadTarget(state == 1 ? "Google Docs" : "Gmail message", state == 3 ? ReadTargetState.Ready : ReadTargetState.Reading);
         tile.SetPreflight("Highlight ready · Voice buffered");
-        if (state == 0) tile.Sync(10, PlaybackTransport.ReadingActivity);
+        if (state == 0) tile.Sync(10, SpeechAudio.Playing);
         else if (state == 1)
         {
             tile.Sync(10, "Paused");
@@ -1136,15 +1133,6 @@ internal sealed class ReaderTile : Form
                     case TileGlyph.Next:
                         graphics.FillRectangle(brush, 3.5f, -5f, 2f, 10f);
                         graphics.FillPolygon(brush, new[] { new PointF(-5.5f, -5.5f), new PointF(2.5f, 0f), new PointF(-5.5f, 5.5f) });
-                        break;
-                    case TileGlyph.SkipBack:
-                    case TileGlyph.SkipForward:
-                        bool back = Glyph == TileGlyph.SkipBack;
-                        graphics.DrawArc(pen, -7f, -7f, 14f, 14f, back ? -150f : -30f, back ? 280f : -280f);
-                        float dx = back ? -1 : 1;
-                        graphics.DrawLines(pen, new[] { new PointF(dx * 1.5f, -4f), new PointF(dx * 6.5f, -4f), new PointF(dx * 6.5f, -9f) });
-                        using (var ten = new Font("Segoe UI", 7f, FontStyle.Bold, GraphicsUnit.Pixel))
-                            graphics.DrawString("10", ten, brush, -6f, -4.5f);
                         break;
                     case TileGlyph.More:
                         for (int i = -1; i <= 1; i++) graphics.FillEllipse(brush, i * 5 - 1.5f, -1.5f, 3, 3);

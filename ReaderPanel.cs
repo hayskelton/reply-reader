@@ -21,6 +21,7 @@ internal sealed class ReaderPanel : Form
 
     private readonly Button[] paceButtons = new Button[Rates.Length];
     private readonly Label status;
+    private readonly Label voiceName, voiceDetails;
     private readonly Label statusDot;
     private readonly Button stopButton;
     private readonly Bitmap mark;
@@ -54,6 +55,7 @@ internal sealed class ReaderPanel : Form
         using (Icon icon = LoadMark(32))
         using (var panel = new ReaderPanel(icon, pace => { }, () => { }))
         {
+            panel.SetVoice(OpenAiSpeech.DefaultVoice, false, true);
             panel.PerformLayout();
             using (var image = new Bitmap(panel.ClientSize.Width, panel.ClientSize.Height))
             {
@@ -75,7 +77,7 @@ internal sealed class ReaderPanel : Form
         }
     }
 
-    internal ReaderPanel(Icon appIcon, Action<int> setRate, Action stop, string voice = OpenAiSpeech.DefaultVoice, bool usesRealtime = true)
+    internal ReaderPanel(Icon appIcon, Action<int> setRate, Action stop)
     {
         Text = "Codex Reply Reader";
         Icon = appIcon;
@@ -97,11 +99,9 @@ internal sealed class ReaderPanel : Form
 
         Panel voiceCard = AddCard(117, 118);
         AddText(voiceCard, "Voice", 14, 8, 350, 23, 10, Paper, FontStyle.Bold);
-        AddText(voiceCard, (usesRealtime ? "OpenAI · " : "Speech API · ") + char.ToUpperInvariant(voice[0]) + voice.Substring(1),
-            14, 36, 377, 26, 12, Peach, FontStyle.Bold);
-        AddText(voiceCard, usesRealtime
-            ? "AI-generated voice. The text you read goes to OpenAI and uses API billing."
-            : "AI-generated voice. The text you read goes to your configured speech provider.",
+        voiceName = AddText(voiceCard, "", 14, 36, 377, 26, 12, Peach, FontStyle.Bold);
+        voiceName.AutoEllipsis = true;
+        voiceDetails = AddText(voiceCard, "",
             14, 67, 377, 36, 9, Muted, FontStyle.Regular);
 
         Panel paceCard = AddCard(246, 141);
@@ -123,6 +123,7 @@ internal sealed class ReaderPanel : Form
 
         statusDot = AddText(this, "●", 27, 514, 19, 29, 11, Mint, FontStyle.Bold);
         status = AddText(this, "", 47, 514, 272, 29, 10, Paper, FontStyle.Regular);
+        status.AutoEllipsis = true;
         stopButton = AddButton(this, "Stop audio", 330, 515, 98, 30, stop);
         Sync(Program.DefaultRate);
         SetStatus("Ready to read", false);
@@ -131,6 +132,15 @@ internal sealed class ReaderPanel : Form
     internal void Sync(int rate)
     {
         for (int index = 0; index < Rates.Length; index++) SetSelected(paceButtons[index], Rates[index] == rate);
+    }
+
+    internal void SetVoice(string name, bool local, bool usesRealtime)
+    {
+        voiceName.Text = (local ? "Local · " : usesRealtime ? "OpenAI · " : "Speech API · ") +
+            ReplyReader.VoiceName(name);
+        voiceDetails.Text = local ? "Speech runs on this computer. Change voices in the tray menu between reads." :
+            usesRealtime ? "AI-generated voice. The text you read goes to OpenAI and uses API billing." :
+            "AI-generated voice. The text you read goes to your configured speech provider.";
     }
 
     internal void SetStatus(string text, bool active)

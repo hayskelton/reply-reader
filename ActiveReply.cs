@@ -16,16 +16,24 @@ internal sealed class ChatTarget
     internal readonly string Title;
     internal readonly bool IsClaudeCode;
     internal readonly ClaudePane Pane;
+    internal readonly CodexChatPane CodexPane;
+    internal AutomationElement Document { get; private set; }
+    private readonly int[] documentId;
+    private readonly string documentTitle;
     private readonly int[] runtimeId;
 
     internal ChatTarget(IntPtr window, string title, int[] runtimeId, bool isClaudeCode = false,
-        ClaudePane pane = ClaudePane.None)
+        ClaudePane pane = ClaudePane.None, CodexChatPane codexPane = null, int[] documentId = null,
+        string documentTitle = null)
     {
         Window = window;
         Title = title;
         this.runtimeId = runtimeId;
         IsClaudeCode = isClaudeCode;
         Pane = pane;
+        CodexPane = codexPane;
+        this.documentId = documentId;
+        this.documentTitle = documentTitle;
     }
 
     internal static ChatTarget Capture(IntPtr window, ClaudePane pane = ClaudePane.None)
@@ -35,14 +43,14 @@ internal sealed class ChatTarget
         if (document == null) return null;
         string title = document.Current.Name;
         if (string.IsNullOrWhiteSpace(title)) return null;
-        var conversations = document.FindAll(TreeScope.Descendants, new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
-            new PropertyCondition(AutomationElement.NameProperty, "Conversation"),
-            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
-        var identity = conversations.Count == 1 ? conversations[0] : document;
+        var conversations = CodexChatPane.Conversations(document);
+        var scope = CodexChatPane.Resolve(document, conversations, AutomationElement.FocusedElement);
+        var identity = scope != null ? scope.Feed ?? scope.Panel ?? document :
+            conversations.Length == 1 ? conversations[0] : document;
         var id = identity.GetRuntimeId();
         if (id == null || id.Length == 0 || document.Current.Name != title || !Native.CanReadWindow(window)) return null;
-        return new ChatTarget(window, title, id);
+        return new ChatTarget(window, scope != null && scope.IsSide ? "Side chat · " + title : title, id, codexPane: scope,
+            documentId: document.GetRuntimeId(), documentTitle: title) { Document = document };
     }
 
     internal static bool Same(ChatTarget first, ChatTarget second)
@@ -50,12 +58,87 @@ internal sealed class ChatTarget
         return first == second || first != null && second != null &&
             first.Window == second.Window && first.Title == second.Title && first.IsClaudeCode == second.IsClaudeCode &&
             first.Pane == second.Pane &&
+            (first.documentId == second.documentId || first.documentId != null && second.documentId != null &&
+                first.documentId.SequenceEqual(second.documentId)) &&
             first.runtimeId.SequenceEqual(second.runtimeId);
+    }
+
+    internal static bool CanOfferSwitch(ChatTarget playing, ChatTarget current, IntPtr foreground)
+    {
+        return current != null && playing != null && current.Window == foreground &&
+            current.Pane != ClaudePane.Choose && !Same(playing, current);
     }
 
     internal static bool MatchesDisplay(ChatTarget displayed, ChatTarget current, bool tileVisible)
     {
-        return !tileVisible || Same(displayed, current);
+        if (!tileVisible || Same(displayed, current)) return true;
+        // A click in the other pane can beat the tile's next readiness poll.
+        return current != null && current.CodexPane != null && current.CodexPane.Feed != null &&
+            displayed != null && (displayed.CodexPane != null && displayed.CodexPane.IsSide) != current.CodexPane.IsSide &&
+            displayed.Window == current.Window && displayed.documentTitle == current.documentTitle &&
+            displayed.documentId != null && current.documentId != null && displayed.documentId.SequenceEqual(current.documentId);
+    }
+}
+
+// The main transcript and the active side tab share a document title and TextPattern.
+internal sealed class CodexChatPane
+{
+    internal readonly AutomationElement Document, Panel, Feed;
+    internal bool IsSide { get { return Panel != null; } }
+
+    private CodexChatPane(AutomationElement document, AutomationElement panel, AutomationElement feed)
+    {
+        Document = document;
+        Panel = panel;
+        Feed = feed;
+    }
+
+    internal static AutomationElement[] Conversations(AutomationElement document)
+    {
+        return document.FindAll(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+            new PropertyCondition(AutomationElement.NameProperty, "Conversation"),
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false)))
+            .Cast<AutomationElement>().Where(e => !ActiveReply.HasDocumentParent(e, document)).ToArray();
+    }
+
+    private static bool PanelFor(AutomationElement element, AutomationElement document, out AutomationElement panel)
+    {
+        panel = null;
+        for (var node = element; node != null; node = TreeWalker.RawViewWalker.GetParent(node))
+        {
+            if (node.Equals(document)) return true;
+            if (node.Current.ControlType == ControlType.Document) return false;
+            if (panel == null && (node.Current.AutomationId ?? "").StartsWith("app-shell-tab-panel-", StringComparison.Ordinal))
+                panel = node;
+        }
+        return false;
+    }
+
+    internal static CodexChatPane Resolve(AutomationElement document, AutomationElement[] feeds, AutomationElement focused)
+    {
+        AutomationElement focusPanel;
+        bool inDocument = PanelFor(focused, document, out focusPanel);
+        var possible = new List<AutomationElement>();
+        bool split = false;
+        foreach (var feed in feeds)
+        {
+            AutomationElement panel;
+            if (!PanelFor(feed, document, out panel)) continue;
+            split |= panel != null;
+            if (Equals(panel, focusPanel) && (panel == null ||
+                (feed.Current.ClassName ?? "").Split(' ').Contains("thread-scroll-container"))) possible.Add(feed);
+        }
+        if (!split && (!inDocument || focusPanel == null)) return null;
+        // A click in an empty or unrelated panel must never route to the parent.
+        var selected = inDocument && possible.Count == 1 ? possible[0] : null;
+        return new CodexChatPane(document, focusPanel, selected);
+    }
+
+    internal bool Mounted()
+    {
+        AutomationElement panel;
+        return Feed != null && !Feed.Current.IsOffscreen && PanelFor(Feed, Document, out panel) && Equals(panel, Panel);
     }
 }
 
@@ -90,25 +173,32 @@ internal sealed class ActiveReply : IDisposable
     internal bool NewerTurnUnfinished { get; private set; }
 
     internal string Read(IntPtr window, CancellationToken cancellation, out PageReply page, out ReadReason failure,
-        out string narrationText)
+        out string narrationText, CodexChatPane scope = null, PageReply prepared = null, AutomationElement current = null)
     {
         page = null;
         narrationText = null;
         Source = null;
         NewerTurnUnfinished = false;
+        if (scope != null && (scope.Feed == null || !scope.Mounted()))
+        {
+            failure = ReadReason.NoCompletedReply;
+            return null;
+        }
         failure = ReadReason.AppServerMissing;
-        string executable = Native.FindBundledCodex(window);
-        if (executable == null) return null;
+        bool side = scope != null && scope.IsSide;
+        string executable = side ? null : Native.FindBundledCodex(window);
+        if (!side && executable == null) return null;
         failure = ReadReason.ChatTitleUnavailable;
-        bool titleConfirmedByToolbar;
-        string title = ReadTitle(window, out titleConfirmedByToolbar);
-        if (title != null)
+        bool titleConfirmedByToolbar = false;
+        var primary = side ? scope.Document : current ?? OpenDocument(window);
+        string title = side ? scope.Document.Current.Name : ReadTitle(window, primary, out titleConfirmedByToolbar);
+        if (title != null && !side)
         {
             string saved = ReadIndexed(window, executable, title, titleConfirmedByToolbar,
-                cancellation, out page, out failure);
+                cancellation, out page, out failure, scope, prepared, primary);
             if (saved != null) return saved;
         }
-        else
+        else if (title == null)
         {
             var document = OpenDocument(window);
             if (document == null) return null;
@@ -120,7 +210,7 @@ internal sealed class ActiveReply : IDisposable
         cancellation.ThrowIfCancellationRequested();
         AutomationElement openDocument;
         string openText;
-        var openBody = FindOpenReply(window, title, null, out openDocument, out openText);
+        var openBody = FindOpenReply(window, title, null, out openDocument, out openText, scope);
         if (openBody == null) return null;
         var openPattern = (TextPattern)openDocument.GetCurrentPattern(TextPattern.Pattern);
         string visible = SpokenText(ReadWithoutReplyButtons(openDocument, openPattern, openBody, -1, openText));
@@ -129,14 +219,15 @@ internal sealed class ActiveReply : IDisposable
         if (string.IsNullOrWhiteSpace(visible) || openDocument.Current.Name != title ||
             !Native.CanReadWindow(window) || openBody.GetText(-1) != openText) return null;
         failure = ReadReason.None;
-        Source = "screen";
+        Source = side ? "codex-side-chat" : "screen";
         NewerTurnUnfinished = false;
-        page = new PageReply(window, title, visible, openDocument, openBody, openText);
+        page = new PageReply(window, title, visible, openDocument, openBody, openText, codexScope: scope);
         return openText;
     }
 
     private string ReadIndexed(IntPtr window, string executable, string title, bool titleConfirmedByToolbar,
-        CancellationToken cancellation, out PageReply page, out ReadReason failure)
+        CancellationToken cancellation, out PageReply page, out ReadReason failure, CodexChatPane scope, PageReply prepared,
+        AutomationElement primary)
     {
         page = null;
         bool initialize;
@@ -174,14 +265,40 @@ internal sealed class ActiveReply : IDisposable
                     return null;
                 }
 
-                AutomationElement document;
-                string rendered;
-                var body = FindOpenReply(window, title, reply, out document, out rendered);
-                string source = body != null ? "saved-exact" : null;
+                if (scope == null && prepared != null && prepared.Reusable(window, title, reply))
+                {
+                    reusable = true;
+                    failure = ReadReason.None;
+                    Source = prepared.SimilarRendering ? "saved-similar" : "saved-exact";
+                    NewerTurnUnfinished = unfinished;
+                    page = prepared;
+                    return reply;
+                }
+                AutomationElement document = null;
+                string rendered = null;
+                TextPatternRange body = null;
+                bool similar = false;
+                // The saved answer is already authoritative. Check the latest
+                // bounded turn before walking old answers or reading a whole chat.
+                if (!unfinished && scope == null && Native.CanReadWindow(window))
+                {
+                    document = primary;
+                    if (document != null && !document.Current.IsOffscreen && document.Current.Name == title)
+                        body = FindLatestForHighlight(document, reply,
+                            () => !cancellation.IsCancellationRequested && Native.CanReadWindow(window),
+                            out rendered, out similar);
+                }
+                cancellation.ThrowIfCancellationRequested();
+                if (body == null)
+                {
+                    similar = false;
+                    body = FindOpenReply(window, title, reply, out document, out rendered, scope);
+                }
+                string source = body == null ? null : similar ? "saved-similar" : "saved-exact";
                 if (source == null && Native.CanReadWindow(window))
                 {
                     bool assistantReplyShown;
-                    string visible = ReadOpenChat(window, title, out assistantReplyShown);
+                    string visible = ReadOpenChat(window, title, out assistantReplyShown, scope);
                     if (visible != null && titleConfirmedByToolbar)
                     {
                         var recent = Call(child, "thread/turns/list", new {
@@ -205,7 +322,8 @@ internal sealed class ActiveReply : IDisposable
                 failure = ReadReason.None;
                 Source = source;
                 NewerTurnUnfinished = unfinished;
-                page = new PageReply(window, title, reply, document, body, rendered);
+                page = new PageReply(window, title, reply, document, body, rendered, codexScope: scope,
+                    anchorsOnly: source == "saved-similar");
                 return reply;
             }
         }
@@ -379,11 +497,10 @@ internal sealed class ActiveReply : IDisposable
         return false;
     }
 
-    private static string ReadTitle(IntPtr window, out bool confirmedByToolbar)
+    private static string ReadTitle(IntPtr window, AutomationElement document, out bool confirmedByToolbar)
     {
         confirmedByToolbar = false;
-        var document = OpenDocument(window);
-        if (document == null) return null;
+        if (document == null || document.Current.IsOffscreen || !Native.CanReadWindow(window)) return null;
         string title = document.Current.Name;
         if (string.IsNullOrWhiteSpace(title)) return null;
         var labels = document.FindAll(TreeScope.Descendants, new AndCondition(
@@ -410,27 +527,58 @@ internal sealed class ActiveReply : IDisposable
     }
 
     internal static TextPatternRange FindOpenReply(IntPtr window, string title, string reply,
-        out AutomationElement document, out string rendered)
+        out AutomationElement document, out string rendered, CodexChatPane scope = null, bool anchorsOnly = false)
     {
         rendered = null;
         document = OpenDocument(window);
         if (document == null || document.Current.Name != title) return null;
+        if (scope != null && (!scope.Document.Equals(document) || !scope.Mounted())) return null;
+        return FindRenderedReply(document, scope, reply, () => Native.CanReadWindow(window), out rendered, anchorsOnly);
+    }
+
+    internal static TextPatternRange FindRenderedReply(AutomationElement document, CodexChatPane scope,
+        string reply, Func<bool> current, out string rendered, bool anchorsOnly)
+    {
+        bool ignored;
+        return FindRenderedCore(document, scope, reply, current, out rendered, anchorsOnly, out ignored);
+    }
+
+    internal static TextPatternRange FindLatestForHighlight(AutomationElement document, string reply,
+        Func<bool> current, out string rendered, out bool similar)
+    {
+        return FindRenderedCore(document, null, reply, current, out rendered, true, out similar);
+    }
+
+    private static TextPatternRange FindRenderedCore(AutomationElement document, CodexChatPane scope,
+        string reply, Func<bool> current, out string rendered, bool anchorsOnly, out bool similar)
+    {
+        similar = false;
+        rendered = null;
+        string title = document.Current.Name;
         object pattern;
         if (!document.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
         var text = (TextPattern)pattern;
-        var markers = document.FindAll(TreeScope.Descendants, new OrCondition(
+        var markerNames = new OrCondition(
             new PropertyCondition(AutomationElement.NameProperty, "ChatGPT said:"),
             new PropertyCondition(AutomationElement.NameProperty, "You said:"),
             new PropertyCondition(AutomationElement.NameProperty, "Copy"),
             new PropertyCondition(AutomationElement.NameProperty, "Read aloud"),
-            new PropertyCondition(AutomationElement.NameProperty, "Stop reading aloud")));
+            new PropertyCondition(AutomationElement.NameProperty, "Stop reading aloud"));
+        var cache = new CacheRequest();
+        cache.Add(AutomationElement.NameProperty);
+        cache.Add(AutomationElement.ControlTypeProperty);
+        AutomationElementCollection markers;
+        using (cache.Activate())
+            markers = (scope == null ? document : scope.Feed).FindAll(TreeScope.Descendants, markerNames);
         AutomationElement author = null;
         AutomationElement copy = null;
         var candidates = new List<Tuple<AutomationElement, AutomationElement, AutomationElement>>();
+        bool latestOnly = reply == null || anchorsOnly;
+        bool requireVisibleFooter = reply == null && scope == null;
         foreach (AutomationElement marker in markers)
         {
-            if (reply == null && HasDocumentParent(marker, document)) continue;
-            var info = marker.Current;
+            if ((reply == null || scope != null) && HasDocumentParent(marker, document)) continue;
+            var info = marker.Cached;
             if (info.ControlType == ControlType.Text && (info.Name == "ChatGPT said:" || info.Name == "You said:"))
             {
                 author = info.Name == "ChatGPT said:" ? marker : null;
@@ -448,23 +596,27 @@ internal sealed class ActiveReply : IDisposable
 
         // With no unique saved chat, use only the newest completed reply exposed in the open chat.
         // A later assistant block without controls may still be generating.
-        if (reply == null && author != null) return null;
+        if (author != null && (anchorsOnly || requireVisibleFooter)) return null;
         string expected = reply == null ? null : NormalizeReply(reply);
-        int earliest = reply == null ? candidates.Count - 1 : 0;
+        int earliest = latestOnly ? candidates.Count - 1 : 0;
         for (int index = candidates.Count - 1; index >= earliest && index >= 0; index--)
         {
-            if (!Native.CanReadWindow(window)) return null;
+            if (!current()) return null;
             var candidate = candidates[index];
-            if (reply == null)
+            if (latestOnly)
             {
                 var action = candidate.Item3.Current;
                 var walker = TreeWalker.RawViewWalker;
                 var group = walker.GetParent(candidate.Item1);
-                if (!action.IsEnabled || action.IsOffscreen || group == null ||
+                if (!action.IsEnabled || (requireVisibleFooter && action.IsOffscreen) || group == null ||
+                    (anchorsOnly && HasDocumentParent(candidate.Item1, document)) ||
                     !group.Equals(walker.GetParent(candidate.Item2)) ||
                     !group.Equals(walker.GetParent(candidate.Item3))) return null;
-                var viewport = ConversationViewport.Find(document, candidate.Item3);
-                if (viewport != null && !viewport.IsNearBottom()) return null;
+                if (requireVisibleFooter)
+                {
+                    var viewport = ConversationViewport.Find(document, candidate.Item3);
+                    if (viewport != null && !viewport.IsNearBottom()) return null;
+                }
             }
             var body = text.RangeFromChild(candidate.Item1);
             var end = text.RangeFromChild(candidate.Item2);
@@ -476,9 +628,16 @@ internal sealed class ActiveReply : IDisposable
             if (expected != null && !MatchesVisibleReply(expected, NormalizeReply(visible)))
             {
                 string cleaned = ReadWithoutReplyButtons(document, text, body, -1, visible);
-                if (!MatchesRenderedReply(reply, cleaned)) continue;
+                if (!MatchesRenderedReply(reply, cleaned))
+                {
+                    if (!anchorsOnly) continue;
+                    // A whole-chat match alone cannot identify the rendered turn.
+                    string turn = NormalizeReply(cleaned);
+                    if (Similarity(expected, turn) < 0.8 || Similarity(turn, expected) < 0.8) continue;
+                    similar = true;
+                }
             }
-            if (document.Current.Name != title || !Native.CanReadWindow(window)) return null;
+            if (document.Current.Name != title || !current() || (scope != null && !scope.Mounted())) return null;
             rendered = visible;
             return body;
         }
@@ -977,7 +1136,7 @@ internal sealed class ActiveReply : IDisposable
     }
 
     // Normalized text of the open chat, or null when the chat changed while it was being read.
-    private static string ReadOpenChat(IntPtr window, string title, out bool assistantReplyShown)
+    private static string ReadOpenChat(IntPtr window, string title, out bool assistantReplyShown, CodexChatPane scope)
     {
         assistantReplyShown = false;
         var document = OpenDocument(window);
@@ -985,8 +1144,11 @@ internal sealed class ActiveReply : IDisposable
         object pattern;
         if (!document.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return null;
         var text = (TextPattern)pattern;
-        string visible = NormalizeReply(ReadWithoutReplyButtons(document, text, text.DocumentRange, 250000));
-        assistantReplyShown = document.FindFirst(TreeScope.Descendants, new AndCondition(
+        if (scope != null && (!document.Equals(scope.Document) || !scope.Mounted())) return null;
+        var range = scope == null ? text.DocumentRange : text.RangeFromChild(scope.Feed);
+        if (range == null) return null;
+        string visible = NormalizeReply(ReadWithoutReplyButtons(document, text, range, 250000));
+        assistantReplyShown = (scope == null ? document : scope.Feed).FindFirst(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
             new PropertyCondition(AutomationElement.NameProperty, "ChatGPT said:"))) != null;
         return document.Current.Name == title && Native.CanReadWindow(window) ? visible : null;

@@ -10,7 +10,7 @@ internal sealed class ScreenshotWordMap
     private static readonly Regex Token = new Regex(@"[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*");
     private readonly PageWords source;
     private readonly PageSection[] sections;
-    private readonly PageSection[][] sentences;
+    private readonly PageLocation[] prepared;
     private readonly int[] screenForSource;
     private readonly int[] sourceForScreen;
     private readonly List<VisibleWord> visible = new List<VisibleWord>();
@@ -32,7 +32,7 @@ internal sealed class ScreenshotWordMap
         string text = string.Join("\n", script);
         source = new PageWords(text);
         this.sections = source.IndexSections(script);
-        sentences = this.sections.Select(s => s.HasWords ? source.Sentences(s) : Array.Empty<PageSection>()).ToArray();
+        var sentences = this.sections.Select(s => s.HasWords ? source.Sentences(s) : Array.Empty<PageSection>()).ToArray();
         int count = this.sections.Length == 0 ? 0 : this.sections.Max(s => s.End);
         var keys = new string[count];
         for (int i = 0; i < count; i++) keys[i] = Key(text, source.At(i));
@@ -56,6 +56,26 @@ internal sealed class ScreenshotWordMap
         foreach (int width in new[] { 3, 5, 8 })
             MatchPhrases(keys, onscreen, width);
         canScroll = FindVisibleRange();
+        // Prepare every visible sentence on the OCR worker, sharing its boxes
+        // across consecutive words. Never bridge an ambiguous or missing match.
+        prepared = new PageLocation[visible.Count];
+        foreach (var sentence in sentences.SelectMany(group => group))
+        {
+            for (int i = sentence.Start; i < sentence.End; )
+            {
+                int first = ScreenIndex(i++);
+                if (first < 0) continue;
+                int end = first + 1;
+                while (i < sentence.End && ScreenIndex(i) == end) { i++; end++; }
+                var boxes = new List<Rectangle>();
+                for (int j = first; j < end; j++)
+                    if (visible[j].WholeWord) boxes.Add(visible[j].Bounds);
+                var line = boxes.ToArray();
+                for (int j = first; j < end; j++)
+                    prepared[j] = new PageLocation { Sentence = line,
+                        Word = visible[j].WholeWord ? new[] { visible[j].Bounds } : null };
+            }
+        }
     }
 
     private static string Key(string text, Match word)
@@ -119,6 +139,7 @@ internal sealed class ScreenshotWordMap
     {
         if (section < 0 || section >= sections.Length || !sections[section].HasWords ||
             context == null || context.Length == 0) return -1;
+        if (context[context.Length / 2] == "[unk]") return source.FindPageWord(context, sections[section]);
         var normalized = new string[context.Length];
         for (int i = 0; i < context.Length; i++)
         {
@@ -147,21 +168,7 @@ internal sealed class ScreenshotWordMap
         int target = CueIndex(section, context);
         int screen = target < 0 ? -1 : ScreenIndex(target);
         if (screen < 0) return new PageLocation { Problem = "The timed word could not be confirmed on screen." };
-        var sentence = sentences[section].First(s => s.Start <= target && target < s.End);
-        int first = target, last = target;
-        while (first > sentence.Start && screen + first - target > 0 &&
-            ScreenIndex(first - 1) == screen + first - target - 1) first--;
-        while (last + 1 < sentence.End && screen + last - target + 1 < visible.Count &&
-            ScreenIndex(last + 1) == screen + last - target + 1) last++;
-        var boxes = new List<Rectangle>();
-        for (int i = first; i <= last; i++)
-        {
-            var word = visible[screen + i - target];
-            // OCR may put several words in one box. Its individual word boundaries are unknown.
-            if (word.WholeWord) boxes.Add(word.Bounds);
-        }
-        return new PageLocation { Sentence = boxes.ToArray(),
-            Word = visible[screen].WholeWord ? new[] { visible[screen].Bounds } : null };
+        return prepared[screen];
     }
 
     private bool FindVisibleRange()

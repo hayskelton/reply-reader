@@ -11,7 +11,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
-internal enum SpeechError { RequestRejected, PassageTooLong, MissingApiKey, AudioTooLong, IncompleteAudio, AudioStreamError, EmptyText, InvalidSettings }
+internal enum SpeechError { RequestRejected, PassageTooLong, MissingApiKey, AudioTooLong, IncompleteAudio, AudioStreamError,
+    EmptyText, InvalidSettings, UnexpectedNarration }
 
 internal sealed class OpenAiSpeechException : Exception
 {
@@ -28,6 +29,47 @@ internal sealed class OpenAiSpeechException : Exception
     }
 }
 
+// Only session setup is shared. Preview cancellation still applies to all narration.
+internal sealed class VoiceWarmup
+{
+    private readonly Func<CancellationToken, Task> connect;
+    private Task<bool> pending;
+    private readonly object sync = new object();
+
+    internal VoiceWarmup(Func<CancellationToken, Task> connect) { this.connect = connect; }
+
+    internal Task<bool> Start()
+    {
+        lock (sync)
+        {
+            if (pending == null || pending.IsCompleted) pending = TryConnect();
+            return pending;
+        }
+    }
+
+    internal async Task<bool> WaitAsync(CancellationToken preview)
+    {
+        preview.ThrowIfCancellationRequested();
+        var shared = Start();
+        var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (preview.Register(() => stopped.TrySetResult(false)))
+        {
+            await Task.WhenAny(shared, stopped.Task).ConfigureAwait(false);
+            preview.ThrowIfCancellationRequested();
+            return await shared.ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> TryConnect()
+    {
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+        {
+            try { await connect(timeout.Token).ConfigureAwait(false); return true; }
+            catch (Exception) { return false; } // A real read reports errors through its normal path.
+        }
+    }
+}
+
 internal sealed class OpenAiSpeech : IDisposable
 {
     internal const string DefaultModel = "gpt-realtime-2.1-mini";
@@ -41,6 +83,7 @@ internal sealed class OpenAiSpeech : IDisposable
     private const int SampleRate = 24000;
     private const int MaxPassageLength = 3000;
     private const int MaxErrorBytes = 8192;
+    private static readonly Regex WordSeparators = new Regex(@"[^\p{L}\p{M}\p{N}\p{Sc}%+−]+");
     // Only fixed provider codes may leave the response. A token-shaped string
     // could still contain echoed input or a credential.
     private static readonly HashSet<string> ProviderCodes = new HashSet<string>(StringComparer.Ordinal)
@@ -56,6 +99,7 @@ internal sealed class OpenAiSpeech : IDisposable
     };
     private readonly HttpClient client;
     private readonly Uri speechEndpoint;
+    private readonly VoiceWarmup warmup;
     private readonly Func<string> readKey;
     private readonly string settingsProblem;
     internal string Model { get; private set; }
@@ -102,6 +146,7 @@ internal sealed class OpenAiSpeech : IDisposable
             client = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false, UseProxy = !endpoint.IsLoopback });
             client.Timeout = Timeout.InfiniteTimeSpan;
         }
+        if (UsesRealtime) warmup = new VoiceWarmup(WarmRealtimeAsync);
         readKey = () => UsesRealtime ? ReadKey(settingsPath, "OPENAI_API_KEY", true)
             : ReadKey(settingsPath, KeySetting, false);
     }
@@ -261,7 +306,8 @@ internal sealed class OpenAiSpeech : IDisposable
     }
 
     internal static async Task ReadRealtimeResponse(Func<Task<Dictionary<string, object>>> next,
-        Action<byte[]> onAudio, CancellationToken cancellation, Action<string> mark, Action<string> verifyTranscript = null)
+        Action<byte[]> onAudio, CancellationToken cancellation, Action<string> mark, Action<string> verifyTranscript = null,
+        Action<string> transcriptDelta = null)
     {
         int received = 0;
         string responseId = null;
@@ -274,6 +320,7 @@ internal sealed class OpenAiSpeech : IDisposable
             var type = Value(message, "type");
             if (type == "response.created")
             {
+                if (responseId != null) throw UnexpectedNarration();
                 responseId = Value(Map(message, "response"), "id");
                 if (string.IsNullOrEmpty(responseId))
                     throw new OpenAiSpeechException(SpeechError.AudioStreamError, "OpenAI returned an invalid voice response.");
@@ -288,6 +335,9 @@ internal sealed class OpenAiSpeech : IDisposable
                 received += bytes.Length;
                 onAudio(bytes);
             }
+            else if (type == "response.output_audio_transcript.delta" && transcriptDelta != null &&
+                responseId != null && Value(message, "response_id") == responseId)
+                transcriptDelta(Value(message, "delta"));
             else if (type == "response.output_audio_transcript.done" && verifyTranscript != null &&
                 responseId != null && Value(message, "response_id") == responseId)
                 verifyTranscript(Value(message, "transcript"));
@@ -306,10 +356,61 @@ internal sealed class OpenAiSpeech : IDisposable
         }
     }
 
+    internal static async Task ReadNarrationResponse(string text, Func<Task<Dictionary<string, object>>> next,
+        Action<byte[]> onAudio, CancellationToken cancellation, Action<string> mark, Action<string> verifyTranscript = null,
+        Action<string> transcriptDelta = null)
+    {
+        // No Realtime audio is playable until this exact passage is complete.
+        // Transcript retention is independent of the in-memory check.
+        string expected = ScriptWords(text);
+        var partial = new StringBuilder();
+        int audioLimit = SampleRate * 2 * Math.Min(180, Math.Max(15, 5 + text.Length / 4));
+        bool confirmed = false;
+        using (var pending = new MemoryStream())
+        {
+            await ReadRealtimeResponse(next, bytes => {
+                if (confirmed || pending.Length + bytes.Length > audioLimit) throw UnexpectedNarration();
+                pending.Write(bytes, 0, bytes.Length);
+            }, cancellation, mark, transcript => {
+                if (verifyTranscript != null) verifyTranscript(transcript);
+                string spoken = ScriptWords(transcript);
+                if (confirmed || expected.Length == 0 || !string.Equals(expected, spoken, StringComparison.OrdinalIgnoreCase) ||
+                    (partial.Length > 0 && !string.Equals(ScriptWords(partial.ToString()), spoken, StringComparison.OrdinalIgnoreCase)))
+                    throw UnexpectedNarration();
+                confirmed = true;
+            }, delta => {
+                if (confirmed) throw UnexpectedNarration();
+                if (transcriptDelta != null) transcriptDelta(delta);
+                partial.Append(delta);
+                if (partial.Length > text.Length * 2 + 64) throw UnexpectedNarration();
+                // Stop a divergent response early, even if audio is still streaming.
+                string prefix = ScriptWords(partial.ToString());
+                if (prefix.Length >= 16 && !expected.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    throw UnexpectedNarration();
+            }).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            if (!confirmed) throw UnexpectedNarration();
+            onAudio(pending.ToArray());
+        }
+    }
+
+    private static string ScriptWords(string text)
+    {
+        return WordSeparators.Replace((text ?? "").Normalize().Replace('’', '\'').Replace("'", "")
+            .Replace('-', '−'), " ").Trim();
+    }
+
+    private static OpenAiSpeechException UnexpectedNarration()
+    {
+        return new OpenAiSpeechException(SpeechError.UnexpectedNarration,
+            "The voice service did not read the passage as written.");
+    }
+
     private async Task StreamRealtimeAsync(string text, Action<byte[]> onAudio, CancellationToken cancellation,
-        Action<string> mark, Action<string> verifyTranscript)
+        Action<string> mark, Action<string> verifyTranscript, Action<string> transcriptDelta)
     {
         ValidateLength(text);
+        if (mark != null) mark("Voice queued");
         await realtimeGate.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
@@ -318,10 +419,11 @@ internal sealed class OpenAiSpeech : IDisposable
             if (mark != null) mark("API started");
             var json = new JavaScriptSerializer { MaxJsonLength = 512 * 1024, RecursionLimit = 24 };
             var connected = await EnsureRealtimeSessionAsync(json, cancellation).ConfigureAwait(false);
+            if (mark != null) mark("Session ready");
             await SendAsync(connected, json, RealtimeRequest(text), cancellation).ConfigureAwait(false);
             if (mark != null) mark("Request sent");
-            await ReadRealtimeResponse(() => ReceiveAsync(connected, json, cancellation),
-                onAudio, cancellation, mark, verifyTranscript).ConfigureAwait(false);
+            await ReadNarrationResponse(text, () => ReceiveAsync(connected, json, cancellation),
+                onAudio, cancellation, mark, verifyTranscript, transcriptDelta).ConfigureAwait(false);
             realtimeLastUsed = DateTime.UtcNow;
         }
         catch (OpenAiSpeechException)
@@ -337,6 +439,16 @@ internal sealed class OpenAiSpeech : IDisposable
                 "OpenAI realtime voice could not finish. Check your connection and API project access.", inner: error);
         }
         finally { realtimeGate.Release(); }
+    }
+
+    internal Task<bool> PrepareConnectionAsync(CancellationToken preview)
+    {
+        return !UsesRealtime || disposed ? Task.FromResult(false) : warmup.WaitAsync(preview);
+    }
+
+    internal void BeginConnection()
+    {
+        if (UsesRealtime && !disposed) warmup.Start();
     }
 
     internal async Task WarmRealtimeAsync(CancellationToken cancellation)
@@ -389,13 +501,33 @@ internal sealed class OpenAiSpeech : IDisposable
     }
 
     internal async Task StreamAsync(string text, Action<byte[]> onAudio, CancellationToken cancellation,
-        Action<string> mark = null, Action<string> verifyTranscript = null)
+        Action<string> mark = null, Action<string> verifyTranscript = null, Action<string> transcriptDelta = null)
     {
         text = NarrationText.ForVoice(text);
         cancellation.ThrowIfCancellationRequested();
         CheckSettings();
-        if (UsesRealtime) await StreamRealtimeAsync(text, onAudio, cancellation, mark, verifyTranscript).ConfigureAwait(false);
+        if (UsesRealtime) await StreamRealtimeAsync(text, onAudio, cancellation, mark, verifyTranscript, transcriptDelta).ConfigureAwait(false);
         else await StreamHttpAsync(text, onAudio, cancellation, mark).ConfigureAwait(false);
+    }
+
+    // A rejected response is never replayed or sent to a second generative model.
+    internal static async Task WithLocalNarrationAsync(Func<Task> narrate, string text, Action<byte[]> onAudio,
+        CancellationToken cancellation, Action retrying)
+    {
+        try
+        {
+            await narrate();
+            return;
+        }
+        catch (OpenAiSpeechException error)
+        {
+            if (error.Reason != SpeechError.UnexpectedNarration) throw;
+        }
+        cancellation.ThrowIfCancellationRequested();
+        retrying();
+        var local = await SpeechAudio.FromWindowsAsync(text, cancellation).ConfigureAwait(false);
+        cancellation.ThrowIfCancellationRequested();
+        local.CopyTo(onAudio);
     }
 
     private async Task StreamHttpAsync(string text, Action<byte[]> onAudio,

@@ -9,6 +9,8 @@ internal static class ScreenshotWordMapCheck
 
     internal static bool Playback()
     {
+        if (!FollowAlong.BridgeGap(1, 1.14, 2, 2) || FollowAlong.BridgeGap(1, 1.14, 1, 2) ||
+            FollowAlong.BridgeGap(1, 1.18, 2, 2) || FollowAlong.BridgeGap(1, 1.1, 2, 1.1)) return false;
         var sections = new[] { "The scheduled review begins today." };
         var follow = new ScreenshotFollowAlong(null, sections);
         var nativeWord = new PageLocation { Word = new[] { new Rectangle(1, 1, 10, 10) } };
@@ -17,9 +19,33 @@ internal static class ScreenshotWordMapCheck
         if (!follow.Preferred) return false;
         var map = new ScreenshotWordMap(sections, Rows(sections[0]), Crop);
         var cue = new[] { "scheduled", "review", "begins" };
+        // Another cue arrives while the viewport worker is still checking the same frame.
+        var frames = new VerifiedPageFrame();
+        int generation = frames.Generation;
+        frames.Publish(map, generation, 1000);
+        if (frames.Current(1000) != map || frames.Current(1090) != map ||
+            !frames.Current(1090).Locate(0, new[] { "review", "begins", "today" }).HasWord ||
+            frames.Current(1300) != null) return false;
+        frames.Invalidate();
+        frames.Publish(map, generation, 1301); // A late worker from before a focus change.
+        if (frames.Current(1302) != null) return false;
+        frames.Publish(map, frames.Generation, 1400);
+        frames.Clear();
+        if (frames.Current(1401) != null) return false;
         var spoken = follow.AtPlayhead(map, 0, cue);
+        var recovered = map.Locate(0, new[] { "the", "scheduled", "[unk]", "begins", "today" });
+        if (!recovered.HasWord || !spoken.HasWord || recovered.Word[0] != spoken.Word[0] ||
+            map.Locate(0, new[] { "scheduled", "[unk]", "begins" }).HasWord) return false;
         var gap = follow.AtPlayhead(map, 0, null);
         if (!spoken.HasWord || !gap.HasSentence || gap.HasWord) return false;
+        var miss = follow.AtPlayhead(map, 0, new[] { "scheduled", "unrecognized", "begins" });
+        if (!miss.HasSentence || miss.HasWord || follow.AtPlayhead(map, 1, null).HasSentence) return false;
+        var unreadableWord = new[] { "scheduled", "different", "begins" };
+        int nativeLookups = 0;
+        Func<PageLocation> locateNative = () => { nativeLookups++; return nativeWord; };
+        if (follow.NativeOnMiss(map, 0, cue, locateNative).HasWord || nativeLookups != 0) return false;
+        if (!follow.NativeOnMiss(map, 0, unreadableWord, locateNative).HasWord || nativeLookups != 1) return false;
+        if (!follow.NativeOnMiss(null, 0, cue, locateNative).HasWord || nativeLookups != 2) return false;
         var moved = new ScreenshotWordMap(sections, Rows(sections[0]), new Rectangle(50, 50, 500, 200));
         return !follow.AtPlayhead(moved, 0, null).HasSentence;
     }
@@ -65,6 +91,16 @@ internal static class ScreenshotWordMapCheck
         var numeric = new ScreenshotWordMap(new[] { "A total of -500 points was posted today." },
             Rows("A total of 500 points was posted today."), Crop);
         if (numeric.Locate(0, new[] { "of", "500", "points" }).HasWord) return false;
+        var amounts = new[] { "The first payment is $25 and the second payment is $25 today." };
+        var amountBoxes = Rows(amounts[0]);
+        var payments = new ScreenshotWordMap(amounts, amountBoxes, Crop);
+        if (!HasBox(payments.Locate(0, new[] { "payment", "is", "[unk]", "[unk]", "and" }), amountBoxes[4]) ||
+            !HasBox(payments.Locate(0, new[] { "is", "[unk]", "[unk]", "today", null }), amountBoxes[10]) ||
+            payments.Locate(0, new[] { "is", "[unk]", "wrong" }).HasWord ||
+            numeric.Locate(0, new[] { "of", "[unk]", "points" }).HasWord) return false;
+        var ambiguous = new ScreenshotWordMap(new[] { "Pay $25 today and pay $35 today." },
+            Rows("Pay $25 today and pay $35 today."), Crop);
+        if (ambiguous.Locate(0, new[] { "pay", "[unk]", "today" }).HasWord) return false;
         var missing = new ScreenshotWordMap(new[] { "Alpha and bravo before the missing word then several other helpful words." },
             Rows("Alpha and bravo before the unknown word then several other helpful words."), Crop);
         if (missing.Locate(0, new[] { "the", "missing", "word" }).HasWord ||

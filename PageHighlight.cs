@@ -25,8 +25,42 @@ internal struct PageSection
     internal bool HasWords { get { return End > Start; } }
 }
 
+// A short, immutable window of actual UI Automation bounds. The playback
+// thread only resolves text here. All provider calls stay on the serial worker.
+internal sealed class NativeWordFrame
+{
+    private readonly PageWords words;
+    private readonly int section, first;
+    private readonly PageSection span;
+    private readonly Rectangle[][] boxes;
+    private readonly Rectangle[] sentence;
+    private readonly long checkedAt;
+
+    internal NativeWordFrame(PageWords words, int section, PageSection span, int first,
+        Rectangle[][] boxes, Rectangle[] sentence, long checkedAt)
+    {
+        this.words = words;
+        this.section = section;
+        this.span = span;
+        this.first = first;
+        this.boxes = boxes;
+        this.sentence = sentence;
+        this.checkedAt = checkedAt;
+    }
+
+    internal PageLocation Locate(int current, string[] context, long now)
+    {
+        if (current != section || context == null || now - checkedAt > 180) return default(PageLocation);
+        int offset = words.FindPageWord(context, span) - first;
+        if (offset < 0 || offset >= boxes.Length) return default(PageLocation);
+        return new PageLocation { Sentence = sentence, Word = boxes[offset] };
+    }
+
+    internal bool NeedsRefresh(long now) { return now - checkedAt >= 60; }
+}
+
 // One verified automatic read. UI Automation calls run serially on a worker.
-internal sealed class PageReply
+internal sealed partial class PageReply
 {
     private const int TextLimit = 32000;
     internal readonly IntPtr Window;
@@ -34,8 +68,11 @@ internal sealed class PageReply
     private readonly string title;
     private readonly string reply;
     private readonly bool selection;
+    private readonly bool anchorsOnly;
+    internal bool SimilarRendering { get { return anchorsOnly; } }
     private readonly Func<bool> viewIsCurrent;
     private readonly bool excludeEmbeddedDocuments;
+    private readonly CodexChatPane codexScope;
     private readonly Stopwatch retry = Stopwatch.StartNew();
     private long nextBind;
     private int failedBinds;
@@ -43,6 +80,8 @@ internal sealed class PageReply
     private TextPatternRange body;
     private string renderedText;
     private PageWords words;
+    private PageWords spokenWords;
+    private PageSection[] spokenSections;
     private ConversationViewport conversation;
     private PageSection[] sectionIndex;
     private int lastSection = -1;
@@ -52,6 +91,30 @@ internal sealed class PageReply
     private long nextSentenceRangeAttempt;
     private int lastVisibleWord = -1;
     private readonly PageScrollRecovery scrollRecovery = new PageScrollRecovery();
+    internal bool ForwardOnly;
+    internal Layout PreparedLayout;
+
+    internal bool Reusable(IntPtr window, string expectedTitle, string expectedReply)
+    {
+        if (window != Window || title != expectedTitle || reply != expectedReply || selection ||
+            codexScope != null || PreparedLayout == null) return false;
+        try { return ValidateLayout(PreparedLayout, () => Native.GetForegroundWindow() == Window); }
+        catch (Exception) { return false; }
+    }
+    private volatile int previousSection = -1;
+    private long previousUntil;
+
+    internal void RequestSection(int section, int step)
+    {
+        System.Threading.Interlocked.Exchange(ref previousUntil, retry.ElapsedMilliseconds + 2500);
+        previousSection = step < 0 ? section : -1;
+    }
+
+    internal static double FollowDelta(double delta, double height, bool backward)
+    {
+        if (height <= 0 || (delta < 0 && !backward)) return 0;
+        return Math.Sign(delta) * Math.Min(Math.Abs(delta), height * .55);
+    }
     private string lastContext;
     private TextPatternRange wordRange;
     private int wordIndex;
@@ -60,20 +123,32 @@ internal sealed class PageReply
 
     internal PageReply(IntPtr window, string title, string reply, AutomationElement document,
         TextPatternRange body, string renderedText, bool selection = false, Func<bool> viewIsCurrent = null,
-        bool excludeEmbeddedDocuments = false)
+        bool excludeEmbeddedDocuments = false, CodexChatPane codexScope = null, bool anchorsOnly = false)
     {
         Window = window;
         this.title = title;
         this.reply = reply;
         this.selection = selection;
+        this.anchorsOnly = anchorsOnly;
         this.viewIsCurrent = viewIsCurrent;
         this.excludeEmbeddedDocuments = excludeEmbeddedDocuments;
+        this.codexScope = codexScope;
         this.document = document;
         this.body = body;
         this.renderedText = renderedText;
     }
 
     internal PageLocation Locate(int section, string[] context, Func<bool> canScroll = null)
+    {
+        return LocateCore(section, context, canScroll, false);
+    }
+
+    internal PageLocation LocateForTracking(int section, string[] context, Func<bool> canScroll)
+    {
+        return LocateCore(section, context, canScroll, true);
+    }
+
+    private PageLocation LocateCore(int section, string[] context, Func<bool> canScroll, bool smooth)
     {
         var result = new PageLocation();
         try
@@ -91,42 +166,20 @@ internal sealed class PageReply
                 body = null;
                 return new PageLocation { Problem = "The visible reply changed during highlighting." };
             }
+            if (Sections == null || section < 0 || section >= Sections.Count) return result;
             if (words == null) IndexBody();
-            if (section < 0 || section >= sectionIndex.Length) return result;
-
-            PageSection span = sectionIndex[section];
-            if (!span.HasWords)
-                return new PageLocation { Problem = "The spoken section could not be matched to the rendered reply." };
-            if (section != lastSection)
-            {
-                lastSection = section;
-                sentences = words.Sentences(span);
-                lastSentence = -1;
-                sentenceRange = null;
-                lastContext = null;
-                wordRange = null;
-                scrollRecovery.Reset();
-            }
-            int wordIndex = ResolveWord(context, span);
-            int sentence = wordIndex < 0 ? Math.Max(0, lastSentence) :
-                Array.FindIndex(sentences, candidate => candidate.Start <= wordIndex && wordIndex < candidate.End);
-            if (sentence != lastSentence)
-            {
-                lastSentence = sentence;
-                sentenceRange = null;
-                nextSentenceRangeAttempt = 0;
-            }
-            if (sentence >= 0 && sentenceRange == null && retry.ElapsedMilliseconds >= nextSentenceRangeAttempt)
-            {
-                ResolveSentence(sentences[sentence], wordIndex);
-            }
+            if (!sectionIndex[section].HasWords)
+                return LocateInChangedSection(section, context, view.BoundingRectangle);
+            int wordIndex = SelectRange(section, context);
+            int sentence = lastSentence;
 
             bool useWord = context != null && wordRange != null;
             TextPatternRange anchor = useWord ? wordRange : sentenceRange;
             if (conversation == null && anchor != null)
                 conversation = ConversationViewport.Find(document, anchor.GetEnclosingElement());
 
-            var viewport = conversation == null ? view.BoundingRectangle : conversation.Bounds(view.BoundingRectangle);
+            var viewport = ViewportBounds(view.BoundingRectangle);
+            if (viewport.IsEmpty) return result;
             var wordBoxes = context == null ? null : ReadBounds(wordRange);
             var sentenceBoxes = ReadBounds(sentenceRange);
             result = LocateBounds(sentenceBoxes, wordBoxes, viewport, sentenceRange != null);
@@ -146,9 +199,15 @@ internal sealed class PageReply
                 anchorBoxes.FirstOrDefault(box => box.Width > 0 && box.Height >= 4);
             double scrollDelta = conversation == null ? 0 : ConversationViewport.ScrollDelta(anchorBox, viewport);
             bool anchorVisible = useWord ? result.HasWord : result.HasSentence;
+            if (anchorVisible && useWord && previousSection == section) previousSection = -1;
+            bool backward = previousSection == section &&
+                retry.ElapsedMilliseconds <= System.Threading.Interlocked.Read(ref previousUntil);
+            bool restrictUp = smooth || ForwardOnly;
+            bool above = restrictUp && scrollDelta < 0 && !backward;
+            if (restrictUp) scrollDelta = FollowDelta(scrollDelta, viewport.Height, backward);
             int targetWord = useWord ? wordIndex : sentence >= 0 ? sentences[sentence].Start : -1;
             if (anchorVisible) lastVisibleWord = targetWord;
-            if (anchor != null && (!anchorVisible || scrollDelta != 0) &&
+            if (anchor != null && !above && (!restrictUp || useWord) && (!anchorVisible || scrollDelta != 0) &&
                 Native.GetForegroundWindow() == Window &&
                 canScroll != null && canScroll())
             {
@@ -157,7 +216,8 @@ internal sealed class PageReply
                 {
                     try
                     {
-                        bool moved = scrollDelta != 0 && conversation.ScrollBy(scrollDelta);
+                        bool moved = scrollDelta != 0 && (smooth ?
+                            conversation.Ease(scrollDelta, canScroll, shift => { }) : conversation.ScrollBy(scrollDelta));
                         if (!moved && !anchorVisible)
                         {
                             double recoveryDelta = conversation == null ? 0 :
@@ -170,10 +230,12 @@ internal sealed class PageReply
                                 recoveryDelta = ConversationViewport.RecoveryStep(viewport.Height,
                                     targetWord.CompareTo(lastVisibleWord));
                             }
-                            if (Native.GetForegroundWindow() == Window && canScroll() &&
-                                (recoveryDelta == 0 || !conversation.ScrollBy(recoveryDelta)))
+                            if (restrictUp) recoveryDelta = FollowDelta(recoveryDelta, viewport.Height, backward);
+                            if (Native.GetForegroundWindow() == Window && canScroll())
                             {
-                                anchor.ScrollIntoView(true);
+                                bool recovered = recoveryDelta != 0 && (smooth ?
+                                    conversation.Ease(recoveryDelta, canScroll, shift => { }) : conversation.ScrollBy(recoveryDelta));
+                                if (!recovered && !restrictUp) anchor.ScrollIntoView(true);
                             }
                         }
                     }
@@ -182,8 +244,7 @@ internal sealed class PageReply
                         result.Problem = "Windows could not scroll the reply into view.";
                         return result;
                     }
-                    viewport = conversation == null ? document.Current.BoundingRectangle :
-                        conversation.Bounds(document.Current.BoundingRectangle);
+                    viewport = ViewportBounds(document.Current.BoundingRectangle);
                     result = LocateBounds(ReadBounds(sentenceRange), context == null ? null : ReadBounds(wordRange),
                         viewport, sentenceRange != null);
                 }
@@ -198,6 +259,236 @@ internal sealed class PageReply
         }
     }
 
+    private int SelectRange(int section, string[] context)
+    {
+        PageSection span = sectionIndex[section];
+        if (section != lastSection)
+        {
+            lastSection = section;
+            sentences = words.Sentences(span);
+            lastSentence = -1;
+            sentenceRange = null;
+            lastContext = null;
+            wordRange = null;
+            scrollRecovery.Reset();
+        }
+        int wordIndex = ResolveWord(context, span);
+        int sentence = wordIndex < 0 ? Math.Max(0, lastSentence) :
+            Array.FindIndex(sentences, candidate => candidate.Start <= wordIndex && wordIndex < candidate.End);
+        if (sentence != lastSentence)
+        {
+            lastSentence = sentence;
+            sentenceRange = null;
+            nextSentenceRangeAttempt = 0;
+        }
+        if (sentence >= 0 && sentenceRange == null && retry.ElapsedMilliseconds >= nextSentenceRangeAttempt)
+        {
+            ResolveSentence(sentences[sentence], wordIndex);
+        }
+        return wordIndex;
+    }
+
+    // Use the verified sentence, not speculative audio context, to look ahead.
+    // Never scroll for a preview. Refuse a batch if the page moved while resolving it.
+    internal NativeWordFrame PrepareLine(int section, string[] context, Func<bool> active, Stopwatch clock)
+    {
+        if (body == null || words == null || lastSection != section ||
+            sentenceRange == null || lastSentence < 0 || !active()) return null;
+        try
+        {
+            var span = sectionIndex[section];
+            var sentence = sentences[lastSentence];
+            int first = context == null ? sentence.Start : words.FindPageWord(context, span);
+            if (first < sentence.Start || first + 1 >= sentence.End) return null;
+            long started = clock.ElapsedMilliseconds;
+            var view = document.Current;
+            if (view.IsOffscreen || view.Name != title || (viewIsCurrent != null && !viewIsCurrent())) return null;
+            var viewport = ViewportBounds(view.BoundingRectangle);
+            var line = VisibleBounds(ReadBounds(sentenceRange), viewport);
+            if (line.Length == 0) return null;
+            var boxes = new List<Rectangle[]>();
+            for (int i = first; i < Math.Min(first + 8, sentence.End); i++)
+            {
+                if (!active() || clock.ElapsedMilliseconds - started > 40) break;
+                var token = words.FigureAt(i) ?? words.At(i);
+                var range = i == wordIndex && wordRange != null ? wordRange : RangeAt(token);
+                var area = VisibleBounds(ReadBounds(range), viewport);
+                if (area.Length == 0 || !area.All(box => line.Any(row => row.IntersectsWith(box)))) break;
+                boxes.Add(area);
+            }
+            if (boxes.Count < 2 || !active() || body.GetText(renderedText.Length + 1) != renderedText ||
+                (viewIsCurrent != null && !viewIsCurrent()) ||
+                !line.SequenceEqual(VisibleBounds(ReadBounds(sentenceRange), ViewportBounds(document.Current.BoundingRectangle))))
+                return null;
+            return new NativeWordFrame(words, section, span, first, boxes.ToArray(), line, started);
+        }
+        catch (ElementNotAvailableException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (System.Runtime.InteropServices.COMException) { return null; }
+    }
+
+    // The UI reads only this immutable snapshot. The serial worker verifies
+    // the text and line rectangles again before each renewal.
+    internal sealed partial class Layout
+    {
+        internal PageWords Words;
+        internal PageSection[] Sections;
+        internal PageWords Spoken;
+        internal PageSection[] SpokenSections;
+        internal Rectangle[] Lines;
+        internal System.Windows.Rect View;
+        internal Dictionary<int, PageLocation> Positions = new Dictionary<int, PageLocation>();
+        internal PageSection[] Spans;
+        internal int SpanIndex, NextWord;
+        internal Rectangle[] Rows;
+
+        // Reserve an extra 30 ms for a provider call while the same worker
+        // still has to fetch positions as well as validate the current view.
+        internal int RefreshAfterMs { get { return SpanIndex < Spans.Length ? 30 : 60; } }
+
+        internal Layout Fork()
+        {
+            var copy = (Layout)MemberwiseClone();
+            copy.Positions = new Dictionary<int, PageLocation>(Positions);
+            return copy;
+        }
+
+        internal PageLocation Lookup(int section, string[] context, out bool unresolved)
+        {
+            int index;
+            return FindPosition(section, context, 0, out unresolved, out index);
+        }
+
+        private PageLocation FindPosition(int section, string[] context, int ordinal, out bool unresolved, out int index)
+        {
+            index = -1;
+            unresolved = false;
+            if (section < 0 || section >= Sections.Length || context == null) return default(PageLocation);
+            bool partial = !Sections[section].HasWords;
+            if (partial && Spoken == null) return default(PageLocation);
+            PageLocation found;
+            index = Resolve(section, context, ordinal);
+            unresolved = index < 0;
+            Positions.TryGetValue(index, out found);
+            // A unique phrase confirms only its own word, never the surrounding sentence.
+            if (partial) found.Sentence = null;
+            return found;
+        }
+    }
+
+    internal bool ValidateLayout(Layout layout, Func<bool> active)
+    {
+        if (layout == null || !active() || body == null || layout.Words != words) return false;
+        var view = document.Current;
+        return !view.IsOffscreen && view.Name == title && (viewIsCurrent == null || viewIsCurrent()) &&
+            body.GetText(renderedText.Length + 1) == renderedText && ViewportBounds(view.BoundingRectangle) == layout.View &&
+            layout.Lines.SequenceEqual(VisibleBounds(ReadBounds(body), layout.View)) && active();
+    }
+
+    internal static bool CanPrepare(long elapsed, int budget, Func<bool> waitingForAudio)
+    {
+        return elapsed < budget || (elapsed < 3000 && waitingForAudio != null && waitingForAudio());
+    }
+
+    internal Layout WarmLayout(Func<bool> active, int budget, Func<bool> waitingForAudio)
+    {
+        if (!active() || Sections == null || (body == null && (!anchorsOnly || !Bind())) || string.IsNullOrEmpty(renderedText) ||
+            renderedText.Length > TextLimit || reply.Length > TextLimit) return null;
+        var timer = Stopwatch.StartNew();
+        Func<bool> preparing = () => active() && CanPrepare(timer.ElapsedMilliseconds, budget, waitingForAudio);
+        if (words == null) IndexBody();
+        if (conversation == null) conversation = ConversationViewport.Find(document, body.GetEnclosingElement());
+        var viewport = ViewportBounds(document.Current.BoundingRectangle);
+        if (viewport.IsEmpty) return null;
+        var layout = new Layout { Words = words, Sections = sectionIndex, View = viewport,
+            Lines = VisibleBounds(ReadBounds(body), viewport) };
+        if (layout.Lines.Length == 0) return null;
+        if (anchorsOnly && sectionIndex.Any(s => !s.HasWords))
+        {
+            EnsureSpokenIndex();
+            layout.Spoken = spokenWords;
+            layout.SpokenSections = spokenSections;
+            layout.Ordered = words.OrderedReply(spokenWords);
+        }
+        layout.Spans = words.LayoutSpans(sectionIndex, layout.Spoken != null).ToArray();
+        if (layout.Spans.Length == 0) return null;
+        FillLayout(layout, preparing);
+        return ValidateLayout(layout, active) ? layout : null;
+    }
+
+    // Reuse the serial validation worker. Never publish partially updated
+    // geometry or read provider objects from the playback thread.
+    internal Layout RenewLayout(Layout previous, Func<bool> active, int limit)
+    {
+        if (!active() || body == null || previous.Words != words) return null;
+        var next = previous;
+        if (limit > 0 && previous.SpanIndex < previous.Spans.Length)
+        {
+            next = previous.Fork();
+            var timer = Stopwatch.StartNew();
+            Func<bool> withinBudget = () => timer.ElapsedMilliseconds < 35 && active();
+            FillLayout(next, () => limit-- > 0 && withinBudget(), withinBudget);
+        }
+        return ValidateLayout(next, active) ? next : null;
+    }
+
+    // After scrolling, start with the current sentence instead of retracing
+    // earlier paragraphs. Do not transfer any rectangles from the old view.
+    internal Layout RebuildLayout(int section, string[] context, Func<bool> active)
+    {
+        var seed = WarmLayout(active, 0, null);
+        if (seed == null || section < 0 || section >= seed.Sections.Length) return null;
+        var span = seed.Sections[section];
+        int position = context == null ? -1 : span.HasWords ? seed.Words.FindPageWord(context, span) :
+            seed.Spoken == null ? -1 : seed.Words.FindAnchoredWord(context, seed.Spoken, seed.SpokenSections[section]);
+        if (!span.HasWords && position < 0) return RenewLayout(seed, active, 6);
+        if (position < 0) position = span.Start;
+        int start = Array.FindIndex(seed.Spans, s => s.Start <= position && position < s.End);
+        if (start < 0) return null;
+        seed.SpanIndex = start;
+        seed.NextWord = position;
+        return RenewLayout(seed, active, 6);
+    }
+
+    private void FillLayout(Layout layout, Func<bool> preparing, Func<bool> afterRow = null)
+    {
+        while (layout.SpanIndex < layout.Spans.Length && preparing())
+        {
+            var sentence = layout.Spans[layout.SpanIndex];
+            if (layout.Rows == null)
+            {
+                layout.Rows = VisibleBounds(ReadBounds(RangeForSpan(sentence, -1)), layout.View);
+                layout.NextWord = Math.Max(sentence.Start, layout.NextWord);
+                // Some providers take a full slice just to return the row.
+                // Preserve it for the next pass and validate before it expires.
+                if (layout.Rows.Length != 0 && afterRow != null && !afterRow()) return;
+            }
+            var rows = layout.Rows;
+            int i = layout.NextWord++;
+            if (rows.Length == 0 || layout.NextWord >= sentence.End)
+            {
+                layout.Rows = null;
+                layout.SpanIndex++;
+            }
+            if (rows.Length == 0) continue;
+            var bounds = ReadBounds(RangeAt(words.FigureAt(i) ?? words.At(i)));
+            if (bounds == null || bounds.Length == 0) continue;
+            // Leave edge cues to the ordinary lookup, which owns scrolling.
+            if (conversation != null && ConversationViewport.ScrollDelta(bounds[0], layout.View) != 0) continue;
+            var area = VisibleBounds(bounds, layout.View);
+            if (area.Length == 0 || !area.All(box => rows.Any(row => row.IntersectsWith(box)))) continue;
+            layout.Positions[i] = new PageLocation { Sentence = rows, Word = area };
+        }
+    }
+
+    private System.Windows.Rect ViewportBounds(System.Windows.Rect documentBounds)
+    {
+        var bounds = conversation == null ? documentBounds : conversation.Bounds(documentBounds);
+        if (codexScope == null) return bounds;
+        var feed = codexScope.Feed.Current;
+        return feed.IsOffscreen ? System.Windows.Rect.Empty : System.Windows.Rect.Intersect(bounds, feed.BoundingRectangle);
+    }
+
     internal Rectangle GetSampleCrop(PageLocation location)
     {
         try
@@ -208,7 +499,7 @@ internal sealed class PageReply
             var view = document.Current;
             if (view.IsOffscreen || view.Name != title) return Rectangle.Empty;
 
-            var viewport = conversation == null ? view.BoundingRectangle : conversation.Bounds(view.BoundingRectangle);
+            var viewport = ViewportBounds(view.BoundingRectangle);
             var replyBounds = VisibleBounds(ReadBounds(body), viewport);
             if (replyBounds.Length == 0) return Rectangle.Empty;
             var visibleReply = replyBounds.Aggregate(Rectangle.Union);
@@ -224,17 +515,42 @@ internal sealed class PageReply
         }
     }
 
+    private void EnsureSpokenIndex()
+    {
+        if (spokenWords != null) return;
+        spokenWords = new PageWords(string.Join("\n", Sections));
+        spokenSections = spokenWords.IndexSections(Sections);
+    }
+
+    private PageLocation LocateInChangedSection(int section, string[] context, System.Windows.Rect documentBounds)
+    {
+        var missing = new PageLocation { Problem = "The spoken section could not be matched to the rendered reply." };
+        if (context == null) return missing;
+        EnsureSpokenIndex();
+        int index = words.FindAnchoredWord(context, spokenWords, spokenSections[section]);
+        if (index < 0) return missing;
+        var range = RangeAt(words.At(index));
+        if (range == null) return missing;
+        if (conversation == null) conversation = ConversationViewport.Find(document, range.GetEnclosingElement());
+        var viewport = ViewportBounds(documentBounds);
+        var bounds = VisibleBounds(ReadBounds(range), viewport);
+        // Only this word is verified. A partial match cannot scroll or select a whole sentence.
+        if (bounds.Length == 0 || Native.GetForegroundWindow() != Window ||
+            (viewIsCurrent != null && !viewIsCurrent())) return missing;
+        return new PageLocation { Word = bounds };
+    }
+
     private int ResolveWord(string[] context, PageSection span)
     {
         if (context == null) return -1;
         string key = string.Join("\u001f", context);
         if (key == lastContext) return wordIndex;
         lastContext = key;
-        wordIndex = words.FindWord(context, span);
+        wordIndex = words.FindPageWord(context, span);
         wordRange = null;
         if (wordIndex >= 0)
         {
-            Match word = words.At(wordIndex);
+            Match word = words.FigureAt(wordIndex) ?? words.At(wordIndex);
             wordRange = RangeAt(word);
             if (wordRange != null)
             {
@@ -291,7 +607,8 @@ internal sealed class PageReply
 
     private TextPatternRange SentenceFromCue(int start, int end, string sentence, PageSection span, int cueWord)
     {
-        if (wordRange == null || cueWord < span.Start || cueWord >= span.End) return null;
+        if (wordRange == null || cueWord < span.Start || cueWord >= span.End || words.FigureAt(cueWord) != null)
+            return null;
         Match cue = words.At(cueWord);
         var range = wordRange.Clone();
         range.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, start - cue.Index);
@@ -324,7 +641,7 @@ internal sealed class PageReply
         return location;
     }
 
-    private static Rectangle[] VisibleBounds(System.Windows.Rect[] boxes, System.Windows.Rect viewport)
+    internal static Rectangle[] VisibleBounds(System.Windows.Rect[] boxes, System.Windows.Rect viewport)
     {
         if (boxes == null || boxes.Length == 0 || viewport.IsEmpty) return Array.Empty<Rectangle>();
         return boxes.Select(box => System.Windows.Rect.Intersect(box, viewport))
@@ -346,18 +663,21 @@ internal sealed class PageReply
         failedBinds++;
         words = null;
         scrollRecovery.Reset();
+        if (codexScope != null && !codexScope.Mounted()) return false;
         if (selection || viewIsCurrent != null)
         {
             object pattern;
             if (document.Current.Name != title || !document.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
                 return false;
-            var documentRange = ((TextPattern)pattern).DocumentRange;
+            var provider = (TextPattern)pattern;
+            var documentRange = codexScope == null ? provider.DocumentRange : provider.RangeFromChild(codexScope.Feed);
+            if (documentRange == null) return false;
             var first = documentRange.FindText(renderedText, false, false);
             var last = documentRange.FindText(renderedText, true, false);
             if (first != null && last != null && first.Compare(last) && first.GetText(renderedText.Length + 1) == renderedText)
                 body = first;
         }
-        else body = ActiveReply.FindOpenReply(Window, title, reply, out document, out renderedText);
+        else body = ActiveReply.FindOpenReply(Window, title, reply, out document, out renderedText, codexScope, anchorsOnly);
         if (body != null) failedBinds = 0;
         return body != null;
     }
@@ -379,7 +699,7 @@ internal sealed class PageReply
         else speechText = ActiveReply.MaskFileLinkLineLabels(saved, renderedText);
         string indexedText = ReadingSections.MaskRenderedMarkers(speechText, selected: selection);
         words = new PageWords(indexedText, saved, alignmentText);
-        sectionIndex = words.IndexSections(Sections);
+        sectionIndex = anchorsOnly ? words.UniqueSections(Sections) : words.IndexSections(Sections);
         lastSection = -1;
         sentenceRange = null;
         lastContext = null;
@@ -392,7 +712,8 @@ internal sealed class PageReply
     {
         if (lastResolvedRange != null && Math.Abs(lastResolvedOffset - word.Index) < 120)
         {
-            if (lastResolvedOffset == word.Index) return lastResolvedRange;
+            if (lastResolvedOffset == word.Index && lastResolvedRange.GetText(word.Length + 1) == word.Value)
+                return lastResolvedRange;
             var nearby = SearchFrom(word, lastResolvedRange, lastResolvedOffset > word.Index);
             if (nearby != null) return nearby;
         }
@@ -471,7 +792,7 @@ internal sealed class PageScrollRecovery
     }
 }
 
-internal sealed class ConversationViewport
+internal sealed partial class ConversationViewport
 {
     private readonly AutomationElement region;
     internal AutomationElement Element { get { return region; } }
@@ -686,6 +1007,9 @@ internal sealed class PageWords
         "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "fig", "no"
     };
     private readonly string text;
+    private static readonly Regex Figure = new Regex(
+        @"(?<![\p{L}\p{N}_])(?<parens>\()?(?:[+\-−]\p{Sc}?|\p{Sc}[+\-−]?)?\d+(?:[.,/]\d+)*[%‰]?(?(parens)\))(?![\p{L}\p{N}_])");
+    private readonly Match[] figures;
     private readonly List<Match> tokens = new List<Match>();
     private readonly List<string> keys = new List<string>();
     private readonly Dictionary<string, List<int>> positions = new Dictionary<string, List<int>>();
@@ -708,6 +1032,13 @@ internal sealed class PageWords
                 positions.Add(key, occurrences = new List<int>());
             occurrences.Add(keys.Count);
             keys.Add(key);
+        }
+        figures = new Match[Count];
+        int word = 0;
+        foreach (Match figure in Figure.Matches(text))
+        {
+            while (word < Count && At(word).Index < figure.Index) word++;
+            while (word < Count && At(word).Index < figure.Index + figure.Length) figures[word++] = figure;
         }
     }
 
@@ -757,6 +1088,43 @@ internal sealed class PageWords
     internal Match At(int index) { return tokens[index]; }
     internal Match After(Match word) { return Token.Match(text, word.Index + word.Length); }
 
+    // For a verified but differently rendered turn, prepare only entire phrases
+    // that occur once on both sides. All other words still require local anchors.
+    internal PageSection[] UniqueSections(IList<string> sections)
+    {
+        var result = IndexSections(sections);
+        var spoken = new PageWords(string.Join("\n", sections));
+        for (int i = 0; i < result.Length; i++)
+        {
+            var span = result[i];
+            int count = span.End - span.Start;
+            if (count < 3) { result[i] = default(PageSection); continue; }
+            var phrase = keys.GetRange(span.Start, count).ToArray();
+            int source = spoken.UniquePhrase(phrase, 0, count - 1);
+            if (source < 0 || UniquePhrase(phrase, 0, count - 1) != span.Start ||
+                Enumerable.Range(0, count).Any(j => NumericSign(span.Start + j) != spoken.NumericSign(source + j)))
+                result[i] = default(PageSection);
+        }
+        return result;
+    }
+
+    // Collect geometry in document order, including gaps between exact sections.
+    // A gap can only be painted through the unique anchored word check.
+    internal IEnumerable<PageSection> LayoutSpans(PageSection[] sections, bool includeGaps)
+    {
+        int cursor = 0;
+        foreach (var span in sections)
+        {
+            if (!span.HasWords) continue;
+            if (includeGaps && cursor < span.Start)
+                foreach (var row in Sentences(new PageSection { Start = cursor, End = span.Start })) yield return row;
+            foreach (var sentence in Sentences(span)) yield return sentence;
+            cursor = span.End;
+        }
+        if (includeGaps && cursor < Count)
+            foreach (var row in Sentences(new PageSection { Start = cursor, End = Count })) yield return row;
+    }
+
     internal PageSection[] IndexSections(IList<string> sections)
     {
         if (sections == null) return new PageSection[0];
@@ -803,9 +1171,114 @@ internal sealed class PageWords
         return spans.ToArray();
     }
 
+    internal Match FigureAt(int index) { return figures[index]; }
+
+    private int BracketedNumber(string[] context, PageSection section, int center)
+    {
+        // Vosk can report the several syllables of one amount as adjacent [unk] cues.
+        // Use the known surrounding words and section edges. A decimal figure can
+        // span multiple PageWords tokens but describes just one visible value.
+        int left = center - 1, right = center + 1;
+        while (left >= 0 && context[left] == "[unk]") left--;
+        while (right < context.Length && context[right] == "[unk]") right++;
+        string before = left < 0 ? null : context[left];
+        string after = right >= context.Length ? null : context[right];
+        int found = -1;
+        for (int i = section.Start; i < section.End; i++)
+        {
+            var figure = figures[i];
+            int first = i;
+            while (figure != null && i + 1 < section.End && figures[i + 1] == figure) i++;
+            if (first > section.Start && (before == null || keys[first - 1] != Key(before))) continue;
+            if (i + 1 < section.End && (after == null || keys[i + 1] != Key(after))) continue;
+            if (found >= 0) return -1;
+            found = first;
+        }
+        return found >= 0 && figures[found] != null ? found : -1;
+    }
+
+    internal int FindTimedWord(string[] context, PageSection section, int ordinal)
+    {
+        if (ordinal > 0 && ordinal <= section.End - section.Start)
+        {
+            int candidate = section.Start + ordinal - 1, center = context.Length / 2;
+            if (context[center] != null && keys[candidate] == Key(context[center]))
+            {
+                bool left = center > 0 && candidate > section.Start && !string.IsNullOrEmpty(context[center-1]);
+                bool right = center + 1 < context.Length && candidate + 1 < section.End && !string.IsNullOrEmpty(context[center+1]);
+                if (!left && !right) return candidate;
+                // A single Hazel mark can span several tokens in a printed amount.
+                // Check the adjacent spoken figure as well as the adjacent digit group.
+                if (left)
+                {
+                    string before = Key(context[center-1]);
+                    int previous = candidate - 1;
+                    if (keys[previous] == before) return candidate;
+                    var figure = figures[previous];
+                    while (figure != null && previous > section.Start && figures[previous-1] == figure) previous--;
+                    if (keys[previous] == before) return candidate;
+                }
+                if (right)
+                {
+                    string after = Key(context[center+1]);
+                    int next = candidate + 1;
+                    if (keys[next] == after) return candidate;
+                    var figure = figures[candidate];
+                    while (figure != null && next < section.End && figures[next] == figure) next++;
+                    if (next < section.End && keys[next] == after) return candidate;
+                }
+            }
+        }
+        return FindPageWord(context, section);
+    }
+
+    internal int FindPageWord(string[] context, PageSection section)
+    {
+        int center = context.Length / 2;
+        int index = FindWord(context, section);
+        if (index < 0) return BracketedToken(context, section, center);
+        if (context[center] == "[unk]") return index;
+        // A unique token in the wrong phrase can otherwise jump across a
+        // paragraph. Apply the same neighbor check as the browser word map.
+        bool left = index > section.Start && center > 0 && !string.IsNullOrEmpty(context[center - 1]);
+        bool right = index + 1 < section.End && center + 1 < context.Length && !string.IsNullOrEmpty(context[center + 1]);
+        if (!left && !right) return index;
+        return (left && keys[index - 1] == Key(context[center - 1])) ||
+            (right && keys[index + 1] == Key(context[center + 1])) ? index : BracketedToken(context, section, center);
+    }
+
+    // A printed compound such as "hotkey" may have two separate speech
+    // timestamps. Keep its box through both, only between unique exact pairs.
+    private int BracketedToken(string[] context, PageSection section, int center)
+    {
+        int found = -1;
+        for (int first = center; first >= 2 && first >= center - 2; first--)
+        {
+            List<int> starts;
+            if (string.IsNullOrEmpty(context[first - 1]) ||
+                !positions.TryGetValue(Key(context[first - 1]), out starts)) continue;
+            foreach (int before in starts)
+            {
+                int i = before + 1;
+                if (i < section.Start + 2 || i + 2 >= section.End ||
+                    Neighbors(i, context, first, -1) < 2) continue;
+                for (int last = center; last < first + 3 && last + 2 < context.Length; last++)
+                {
+                    if (Neighbors(i, context, last, 1) < 2) continue;
+                    if (figures[i] != null || (found >= 0 && found != i)) return -1;
+                    var parts = context.Skip(first).Take(last - first + 1);
+                    if (!parts.Contains("[unk]") && Key(string.Concat(parts)) != keys[i]) continue;
+                    found = i;
+                }
+            }
+        }
+        return found;
+    }
+
     internal int FindWord(string[] context, PageSection section)
     {
         int center = context.Length / 2;
+        if (context[center] == "[unk]") return BracketedNumber(context, section, center);
         List<int> candidates;
         if (!positions.TryGetValue(Key(context[center]), out candidates)) return -1;
 
@@ -824,6 +1297,83 @@ internal sealed class PageWords
             else if (score == bestScore) tied = true;
         }
         return tied ? -1 : best;
+    }
+
+    // A small display label can break a full paragraph match. Only accept an
+    // ordered map if every spoken token has the same position scanning from
+    // both ends of this verified reply. Never split or change a printed value.
+    internal int[] OrderedReply(PageWords spoken)
+    {
+        if (spoken.Count < 3 || Count < spoken.Count) return null;
+        var order = new int[spoken.Count];
+        int page = 0;
+        for (int i = 0; i < spoken.Count; i++)
+        {
+            while (page < Count && keys[page] != spoken.keys[i]) page++;
+            if (page == Count || NumericSign(page) != spoken.NumericSign(i) ||
+                (figures[page] == null ? null : figures[page].Value) !=
+                (spoken.figures[i] == null ? null : spoken.figures[i].Value)) return null;
+            // Limit insertions to a word cue's radius. More distant matches
+            // still need independent local phrases.
+            if (i > 0 && page - order[i - 1] > 5) return null;
+            order[i] = page++;
+        }
+        page = Count - 1;
+        for (int i = spoken.Count - 1; i >= 0; i--)
+        {
+            while (page > order[i] && keys[page] != spoken.keys[i]) page--;
+            if (page-- != order[i]) return null;
+        }
+        return order;
+    }
+
+    internal int FindAnchoredWord(string[] context, PageWords spoken, PageSection section)
+    {
+        if (context == null || context.Length < 3 || !section.HasWords) return -1;
+        int center = context.Length / 2;
+        var phrase = context.Select(w => string.IsNullOrEmpty(w) ? null : Key(w)).ToArray();
+        int found = -1;
+        for (int left = center; left >= 0 && phrase[left] != null; left--)
+        {
+            for (int right = center; right < phrase.Length && phrase[right] != null; right++)
+            {
+                if (right - left < 2) continue;
+                int inScript = spoken.UniquePhrase(phrase, left, right);
+                if (inScript < section.Start || inScript + right - left >= section.End) continue;
+                int onPage = UniquePhrase(phrase, left, right);
+                if (onPage < 0) continue;
+                int word = onPage + center - left;
+                if (NumericSign(word) != spoken.NumericSign(inScript + center - left)) continue;
+                if (found >= 0 && found != word) return -1;
+                found = word;
+            }
+        }
+        return found;
+    }
+
+    private char NumericSign(int index)
+    {
+        var token = tokens[index];
+        if (!char.IsDigit(token.Value[0]) || token.Index == 0) return '\0';
+        char prefix = text[token.Index - 1];
+        return prefix == '+' ? '+' : prefix == '-' || prefix == '−' ? '-' : '\0';
+    }
+
+    private int UniquePhrase(string[] phrase, int left, int right)
+    {
+        List<int> starts;
+        if (!positions.TryGetValue(phrase[left], out starts)) return -1;
+        int found = -1;
+        foreach (int start in starts)
+        {
+            if (start + right - left >= keys.Count) break;
+            int offset = 1;
+            while (offset <= right - left && keys[start + offset] == phrase[left + offset]) offset++;
+            if (offset <= right - left) continue;
+            if (found >= 0) return -1;
+            found = start;
+        }
+        return found;
     }
 
     private int Neighbors(int index, string[] context, int center, int direction)
@@ -872,10 +1422,80 @@ internal sealed class PageHighlight : Form
         }
     }
 
+    private Rectangle from, destination;
+    private long started;
+    private readonly Stopwatch motion = Stopwatch.StartNew();
+
+    // Cover the new word on its audio onset. Ease only the trailing edge,
+    // never sweep across intervening words or across a line break.
+    internal static Rectangle Transition(Rectangle previous, Rectangle target, long milliseconds)
+    {
+        int gap = target.Left - previous.Right;
+        if (previous.IsEmpty || milliseconds >= 40 || Math.Abs(previous.Top - target.Top) > target.Height / 3 ||
+            gap < -2 || gap > target.Height || previous.Left >= target.Left) return target;
+        double remaining = 1 - milliseconds / 40.0;
+        // On short words even a single character of overhang can dominate the marker.
+        int reach = Math.Min(target.Width / 5, Math.Min(Math.Max(0, gap), target.Height / 4));
+        int trail = (int)Math.Round(reach * remaining * remaining);
+        return Rectangle.FromLTRB(target.Left - Math.Max(0, trail), target.Top, target.Right, target.Bottom);
+    }
+
+    internal bool Targets(Rectangle[] areas)
+    {
+        return areas.Length == 1 && destination == areas[0];
+    }
+
+    internal void PresentWord(Rectangle[] areas)
+    {
+        if (areas.Length != 1)
+        {
+            destination = Rectangle.Empty;
+            Present(areas);
+            return;
+        }
+        if (!Visible || destination != areas[0])
+        {
+            from = Visible ? destination : Rectangle.Empty;
+            destination = areas[0];
+            started = motion.ElapsedMilliseconds;
+        }
+        Advance();
+    }
+
+    internal void Advance()
+    {
+        if (destination.IsEmpty) return;
+        Rectangle box = Transition(from, destination, motion.ElapsedMilliseconds - started);
+        if (box == destination) from = Rectangle.Empty;
+        if (!Visible || visibleAreas == null || visibleAreas.Length != 1 || visibleAreas[0] != box)
+            Present(new[] { box });
+    }
+
     internal void Present(Rectangle[] areas)
     {
-        if (visibleAreas == null || !visibleAreas.SequenceEqual(areas))
+        Place(areas);
+        if (!Visible)
         {
+            using (Native.PhysicalPixelScope.Enter()) Show();
+            Update();
+        }
+    }
+
+    internal void Place(Rectangle[] areas)
+    {
+        if (IsHandleCreated && visibleAreas != null && visibleAreas.SequenceEqual(areas)) return;
+        using (Native.PhysicalPixelScope.Enter())
+        {
+            if (!IsHandleCreated) CreateHandle();
+            if (areas.Length == 1)
+            {
+                if (Region != null) Region = null;
+                bool resized = Size != areas[0].Size;
+                Bounds = areas[0];
+                if (resized && Visible) Update();
+                visibleAreas = areas;
+                return;
+            }
             Rectangle bounds = areas.Aggregate(Rectangle.Union);
             var mask = new Region();
             mask.MakeEmpty();
@@ -889,6 +1509,5 @@ internal sealed class PageHighlight : Form
             Region = mask;
             visibleAreas = areas;
         }
-        if (!Visible) Show();
     }
 }

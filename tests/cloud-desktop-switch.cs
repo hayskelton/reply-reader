@@ -165,9 +165,104 @@ internal static class CloudDesktopSwitch
         try { await VerifySwitch(app, speech); }
         catch (Exception error) { File.WriteAllText("switch-result.txt", error.ToString()); }
     }
-    // Safe on a developer machine: no resident, device, windows, focus changes or persisted settings.
+
+    private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    private static void Set(object target, string name, object value)
+    {
+        target.GetType().GetField(name, Instance).SetValue(target, value);
+    }
+
+    private static object Invoke(ReplyReader app, string name, params object[] args)
+    {
+        return typeof(ReplyReader).GetMethod(name, Instance).Invoke(app, args);
+    }
+
+    // Exercise the real read transition and audio routing without starting the resident,
+    // registering shortcuts, showing the tile or connecting to a speech provider.
+    private static async Task CheckReadSession(string root, bool toolbar, bool startCapture, bool finishCapture)
+    {
+        const string text = "Fixture text.";
+        string folder = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        var app = (ReplyReader)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(ReplyReader));
+        var provider = new OfflineSpeech();
+        using (var speech = new OpenAiSpeech(new HttpClient(provider), () => "synthetic"))
+        using (var playback = new PlaybackTransport((s, b) => { }, (s, e) => { }, () => new SilentDevice()))
+        using (var timer = new System.Windows.Forms.Timer())
+        using (var icon = new NotifyIcon())
+        using (var hazel = new LocalVoice(folder, "hazel"))
+        {
+            foreach (var name in new[] { "previews", "chromeWordTimes", "openings", "replayReview" })
+                Set(app, name, Activator.CreateInstance(typeof(ReplyReader).GetField(name, Instance).FieldType, true));
+            Set(app, "speech", speech);
+            Set(app, "playback", playback);
+            Set(app, "followClock", Stopwatch.StartNew());
+            Set(app, "followDiagnostics", new FollowDiagnostics((a, b) => { }));
+            Set(app, "stripTimer", timer);
+            Set(app, "icon", icon);
+            Set(app, "local", hazel);
+            Set(app, "reading", true);
+            Set(app, "nextVoice", "marin");
+            var request = new ChromeReadRequest("session", text, "article", 0, toolbar ? "toolbar" : null);
+            var timing = toolbar ? null : new ChromePlaybackTiming(text);
+            if (toolbar) Set(app, "pendingChromeRead", request.RequestId);
+            else
+            {
+                Set(app, "chromeRequest", request);
+                Set(app, "chromeTiming", timing);
+            }
+            Check(Invoke(app, "ResetChromePlayback", request) == timing, "Seek lost the active timing map");
+            Check(Field<string>(app, "pendingChromeRead") == null, "Toolbar request did not finish opening");
+
+            var pending = new TaskCompletionSource<FollowAlong.LocalClip>();
+            Set(hazel, "openingText", text);
+            Set(hazel, "openingClip", pending.Task);
+            var buffer = new SpeechBuffer(1);
+            var run = new ReadRun(folder);
+            var review = new SpeechTranscriptReview(folder, run.Id);
+            Set(app, "captureSpeechTranscripts", startCapture);
+            var passage = (Task)Invoke(app, "StreamPassageAsync", review, text, 1, buffer, run, CancellationToken.None, null);
+            Check(provider.Calls == 0, "A queued provider received " + provider.Calls +
+                " request(s) during " + (toolbar ? "toolbar lookup" : "a seek"));
+            Check(!passage.IsCompleted && Field<bool>(app, "reading"), "Local opening did not stay active");
+            Set(app, "captureSpeechTranscripts", finishCapture);
+            pending.SetResult(new FollowAlong.LocalClip { Pcm = new byte[] { 5, 6, 7, 8 } });
+            await passage;
+            Check(buffer.BufferedSeconds > 0 && provider.Calls == 0, "Expected only local audio");
+            var captures = Path.Combine(folder, "speech-transcripts");
+            int count = Directory.Exists(captures) ? Directory.GetFiles(captures, "*.jsonl", SearchOption.AllDirectories).Length : 0;
+            Check(count == (startCapture && finishCapture ? 1 : 0), "Transcript consent changed while audio was pending");
+
+            if (toolbar) Invoke(app, "ResetChromePlayback", new ChromeReadRequest("other", "Next read.", "article", 0));
+            else Invoke(app, "SetActivity", "Ready to read", false);
+            Check(Field<LocalVoice>(app, "local") == null && Field<string>(app, "nextVoice") == null,
+                "Queued voice did not apply after the read ended");
+            await (Task)Invoke(app, "StreamPassageAsync", null, "Next read.", 1, new SpeechBuffer(1), new ReadRun(folder),
+                CancellationToken.None, null);
+            Check(provider.Calls == 1, "Expected the provider only for the next read");
+        }
+    }
+
+    // Safe on a developer machine. No resident, device, visible windows or persisted settings.
     private static async Task CheckPcm()
     {
+        var folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "rr-session-" + Guid.NewGuid().ToString("N")));
+        string previous = EventLog.Folder;
+        try
+        {
+            EventLog.Folder = folder.FullName;
+            await CheckReadSession(folder.FullName, false, true, false);
+            await CheckReadSession(folder.FullName, false, false, true);
+            await CheckReadSession(folder.FullName, true, true, true);
+            await CheckReadSession(folder.FullName, true, false, false);
+        }
+        finally
+        {
+            EventLog.Folder = previous;
+            folder.Delete(true);
+        }
+
         var buffer = new SpeechBuffer();
         var speech = new OfflineSpeech();
         Exception failed = null;

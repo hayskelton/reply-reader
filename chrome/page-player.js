@@ -52,17 +52,13 @@
     [aria-pressed=false] .locator::before { display:none; }
     .voice-badge { display:grid; place-items:center; width:23px; height:23px; background:linear-gradient(145deg,#665994,#673751);
       color:white; border-radius:50%; font:700 13px/1 Georgia,serif; }
-    .skip { position:relative; display:grid; place-items:end center; width:22px; height:23px;
-      padding-bottom:1px; font:700 9px/1 system-ui,sans-serif; }
-    .skip::before { content:'↶'; position:absolute; top:-4px; left:0; width:100%; font:24px/1 system-ui,sans-serif; }
-    .forward::before { content:'↷'; }
     .panel,.note { position:absolute; right:calc(100% + 8px); top:0; width:max-content; max-width:min(250px,75vw);
       max-height:65vh; overflow:auto; border-radius:12px; padding:6px; }
     .panel button,.panel label,.voice { display:block; width:100%; padding:6px 9px; text-align:left; border-radius:6px; white-space:nowrap; }
     .panel [aria-checked=true] { background:#efe8f6; font-weight:700; }
     .panel label { display:flex; align-items:center; gap:7px; cursor:pointer; }
     .panel input { margin:0; }
-    .voice { color:#475561; }
+    .voice { color:#475561; white-space:normal; overflow-wrap:anywhere; }
     .note { width:max-content; max-width:min(260px,70vw); padding:9px 12px; }
     @media (max-height:460px) { :host { top:10px !important; } .capsule button { height:28px; } .time { bottom:auto; right:calc(100% + 4px); top:3px; } }
     @media (max-height:360px) {
@@ -174,10 +170,8 @@
   quickFollow.setAttribute('aria-pressed', 'true');
   const stop = button(primary, 'Stop', '', () => control('stop'));
   stop.firstChild.className = 'stop';
-  const back = button(secondary, 'Back 10 seconds', '10', () => control('skipBack'));
-  const forward = button(secondary, 'Forward 10 seconds', '10', () => control('skipForward'));
-  back.firstChild.className = 'skip back';
-  forward.firstChild.className = 'skip forward';
+  const back = button(secondary, 'Previous section', '\u23ee\ufe0e', () => control('skipBack'));
+  const forward = button(secondary, 'Next section', '\u23ed\ufe0e', () => control('skipForward'));
   const voiceButton = button(secondary, 'Voice', '', () => togglePanel('voice'));
   voiceButton.setAttribute('aria-controls', 'settings');
   voiceButton.firstChild.className = 'voice-badge';

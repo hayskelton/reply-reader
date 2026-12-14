@@ -43,6 +43,7 @@ internal sealed class ChromeReadRequest
 // Passage text and cues travel over a separate user-invoked reading port.
 internal sealed class ChromeNativeBridge : IDisposable
 {
+    internal volatile string Voice;
     internal const string Origin = "chrome-extension://ajkdkageimbgbfbcfpjpajlebbejdcek/";
     private const int MaxText = 64000;
     private const int MaxFrame = 400000;
@@ -60,7 +61,6 @@ internal sealed class ChromeNativeBridge : IDisposable
     private readonly Action<string, string, int> onControl;
     private readonly Action onToolbarChanged;
     private readonly Action<string> onToolbarReadFailed;
-    private readonly string voice;
     private readonly Stopwatch toolbarClock = Stopwatch.StartNew();
     private const long PresenceLifetime = 12000, RequestLifetime = 8000;
     private readonly List<Presence> presences = new List<Presence>();
@@ -79,7 +79,7 @@ internal sealed class ChromeNativeBridge : IDisposable
         this.onControl = onControl;
         this.onToolbarChanged = onToolbarChanged;
         this.onToolbarReadFailed = onToolbarReadFailed;
-        this.voice = voice;
+        Voice = voice;
         Task.Run((Action)Listen);
     }
 
@@ -325,7 +325,7 @@ internal sealed class ChromeNativeBridge : IDisposable
             Connection target;
             if (session == null || !sessions.TryGetValue(session, out target)) return;
             target.Queue(new { type = "status", session, state, message, speed, remainingSeconds, remainingEstimated,
-                voice, desktopPlayerVisible }, controlMessage: state == "error", statusMessage: state != "error");
+                voice = Voice, desktopPlayerVisible }, controlMessage: state == "error", statusMessage: state != "error");
         }
     }
 

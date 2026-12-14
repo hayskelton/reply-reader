@@ -12,6 +12,9 @@
 !/*.cs
 !/Build.ps1
 !/MakeIcon.py
+!/LocalVoice.py
+!/Install-HazelTiming.ps1
+!/tests/Test-HazelTiming.py
 !/Reader.ico
 !/tests/
 !/tests/*.cs

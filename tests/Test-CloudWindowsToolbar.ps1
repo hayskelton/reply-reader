@@ -24,6 +24,8 @@ $driver = Join-Path $scratch 'CloudToolbar.exe'
 New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
     & (Join-Path $repo 'Build.ps1') -OutputPath $reader | Out-Null
+    & python -I -B (Join-Path $PSScriptRoot 'Test-HazelTiming.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Local voice timing tests failed.' }
     $references = 'WindowsBase', 'UIAutomationClient', 'UIAutomationTypes' | ForEach-Object {
         "/reference:$framework/WPF/$_.dll"
     }
@@ -35,7 +37,8 @@ try {
         (Join-Path $PSScriptRoot 'cloud-desktop-switch.cs')
     if ($LASTEXITCODE -ne 0) { throw 'The Windows desktop player switch test did not compile.' }
     $pcmCheck = Start-Process -FilePath $switchReader -ArgumentList '--check-pcm' -WindowStyle Hidden -Wait -PassThru
-    if ($pcmCheck.ExitCode -ne 0) { throw 'Synthetic PCM did not pause and resume on the reader transport.' }
+    if ($pcmCheck.ExitCode -ne 0) { throw 'Offline voice routing, transcript capture or playback failed.' }
+    Write-Output 'Queued voice, transcript consent, pause and resume checks passed.'
     & node --check (Join-Path $PSScriptRoot 'cloud-windows-toolbar.cjs')
     if ($LASTEXITCODE -ne 0) { throw 'The Windows browser driver did not parse.' }
 
@@ -49,6 +52,17 @@ try {
     $checks = Start-Process -FilePath $reader -ArgumentList ('--verify-diagnostics "' + $diagnostics + '"') -WindowStyle Hidden -Wait -PassThru
     Get-Content -LiteralPath $diagnostics
     if ($checks.ExitCode -ne 0) { throw 'Offline narration and reader diagnostics failed.' }
+    $trackingDriver = Join-Path $scratch 'HostedTracker.exe'
+    & (Join-Path $framework 'csc.exe') /nologo /target:exe /warnaserror+ "/out:$trackingDriver" @references `
+        /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll `
+        (Join-Path $PSScriptRoot 'cloud-tracker.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'The hosted tracker test did not compile.' }
+    & node --check (Join-Path $PSScriptRoot 'cloud-tracker.cjs')
+    if ($LASTEXITCODE -ne 0) { throw 'The hosted layout fixture did not parse.' }
+    if ($HostedDesktop) {
+        & node (Join-Path $PSScriptRoot 'cloud-tracker.cjs') $trackingDriver $reader $scratch
+        if ($LASTEXITCODE -ne 0) { throw 'The tracked browser fixture failed.' }
+    }
     $nativeControls = Join-Path $scratch 'CloudNativeControls.exe'
     & (Join-Path $framework 'csc.exe') /nologo /target:exe /warnaserror+ "/out:$nativeControls" /reference:System.Web.Extensions.dll (Join-Path $PSScriptRoot 'cloud-native-controls.cs')
     if ($LASTEXITCODE -ne 0) { throw 'The native player control fixture did not compile.' }
@@ -73,7 +87,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Saved Codex narration did not reach the expected speech payload.' }
 
     if ($HostedDesktop) {
-        & (Join-Path $PSScriptRoot 'Test-ScreenshotFollow.ps1') -ReaderPath $reader
+        & (Join-Path $PSScriptRoot 'Test-ScreenshotFollow.ps1') -ReaderPath $reader -HostedDesktop
         $installed = & (Join-Path $repo 'chrome/Install-ChromeReader.ps1') -ReaderPath $reader
         if ((Test-Path -LiteralPath (Join-Path $scratch '.env.local')) -or !(Test-Path -LiteralPath $registry)) {
             throw 'Expected a registered, credential-free test installation.'

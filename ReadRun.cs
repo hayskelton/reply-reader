@@ -52,13 +52,70 @@ internal sealed class ReadRun
         }
     }
 
-    internal void Count(string name)
+    private WordCue measured;
+    private long lastTick = -1, gapMs, longestGap;
+    private bool missing, shown, previousTimed;
+    private long observedMs, missingMs, longestInterval;
+    private double previousSeconds;
+    private readonly List<int> delays = new List<int>();
+
+    // Screen visibility sampled on playback ticks, independent of screenshot
+    // verification. Exclude speech pauses and time spent outside the reader.
+    internal void ObserveMarker(WordCue cue, WordCue visible, double seconds, double speed, long now)
+    {
+        lock (facts)
+        {
+            long interval = now - lastTick;
+            if (lastTick >= 0 && interval > 0 && interval <= 250 && previousTimed)
+            {
+                observedMs += interval;
+                if (missing)
+                {
+                    missingMs += interval;
+                    gapMs += interval;
+                    longestGap = Math.Max(longestGap, gapMs);
+                    AddTime("cue_missing", interval);
+                }
+            }
+            // A long sampling interval can hide skipped words. Report it separately
+            // when audio advanced at playback speed, excluding pauses and seeks.
+            if (lastTick >= 0 && interval > 0 && speed > 0 &&
+                Math.Abs(1000 * (seconds - previousSeconds) / speed - interval) <= 60)
+            {
+                longestInterval = Math.Max(longestInterval, interval);
+                if (interval > 100) Count("slow_ticks");
+            }
+            if (interval > 250) missing = false;
+            previousSeconds = seconds;
+            lastTick = now;
+            bool timed = cue.Context != null && !cue.BetweenWords;
+            previousTimed = timed;
+            bool blank = timed && !visible.IsSameWord(cue);
+            if (blank && !missing) { Count("cue_gaps"); gapMs = 0; }
+            missing = blank;
+            if (!timed) return;
+            if (!measured.IsSameWord(cue))
+            {
+                measured = cue;
+                shown = false;
+                Count("timed_words");
+                if (cue.Estimated) Count("estimated_words");
+            }
+            if (!blank && !shown && speed > 0)
+            {
+                shown = true;
+                delays.Add((int)Math.Max(0, Math.Round(1000 * (seconds - cue.StartSeconds) / speed)));
+            }
+        }
+    }
+
+    internal void Count(string name, int amount = 1)
     {
         lock (facts)
         {
             int current;
             counts.TryGetValue(name, out current);
-            counts[name] = current + 1;
+            counts[name] = current + amount;
         }
     }
 
@@ -88,7 +145,10 @@ internal sealed class ReadRun
     {
         if (DateTimeOffset.UtcNow >= until) return Task.CompletedTask;
         var pressed = DateTimeOffset.Now;
-        return Task.Run(() => PageSamples.CaptureAttempt(folder, id, window, pressed, until, claudeCode, requestedPane, expectedTarget));
+        return Task.Run(() => {
+            using (Native.PhysicalPixelScope.Enter())
+                PageSamples.CaptureAttempt(folder, id, window, pressed, until, claudeCode, requestedPane, expectedTarget);
+        });
     }
 
     internal void FirstAudio()
@@ -164,6 +224,12 @@ internal sealed class ReadRun
             "total_ms", timing.ElapsedMs,
             "found_ms", timing.At("Latest reply found") ?? timing.At("Selection captured"),
             "first_audio_ms", timing.At("First audio played"),
+            "voice_queued_ms", timing.At("Voice queued"),
+            "api_started_ms", timing.At("API started"),
+            "session_ready_ms", timing.At("Session ready"),
+            "request_sent_ms", timing.At("Request sent"),
+            "audio_received_ms", timing.At("First audio received"),
+            "api_finished_ms", timing.At("API finished"),
             "chars", Chars, "requests", Requests,
             "generated_s", Math.Round(generatedSeconds, 1), "played_s", Math.Round(Math.Min(generatedSeconds, playedSeconds), 1),
             "heard_share", generatedSeconds <= 0 ? (object)null : Math.Round(Math.Min(generatedSeconds, playedSeconds) / generatedSeconds, 2),
@@ -171,6 +237,15 @@ internal sealed class ReadRun
         };
         lock (facts)
         {
+            if (lastTick >= 0)
+            {
+                facts["hl_longest_gap_ms"] = longestGap;
+                facts["hl_longest_tick_ms"] = longestInterval;
+                if (observedMs > 0) facts["hl_timed_share"] = Math.Round(1 - missingMs / (double)observedMs, 3);
+                facts["hl_words_shown"] = delays.Count;
+                delays.Sort();
+                if (delays.Count > 0) facts["hl_onset_p95_ms"] = delays[(int)Math.Ceiling(delays.Count * .95) - 1];
+            }
             foreach (var fact in facts) { summary.Add(fact.Key); summary.Add(fact.Value); }
             foreach (var count in counts) { summary.Add("n_" + count.Key); summary.Add(count.Value); }
             // What the reader believes it drew on the page while audio played, in seconds per state.

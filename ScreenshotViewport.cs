@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using System.Windows.Forms;
 using Rect = System.Windows.Rect;
 
@@ -20,6 +21,8 @@ internal sealed class ScreenshotViewport
     private readonly Rectangle viewport;
     private readonly Rectangle message;
     private readonly double viewSize;
+    private string capturedText;
+    private Rect[] capturedLines;
     private IntPtr sentenceOverlay;
     private IntPtr wordOverlay;
     internal readonly double ScrollPosition;
@@ -219,12 +222,38 @@ internal sealed class ScreenshotViewport
     {
         try
         {
-            if (Native.GetForegroundWindow() != target.Window || document.Current.Name != target.Title ||
+            if (Native.GetForegroundWindow() != target.Window || ClearBounds(Bounds, sentence, word) != Bounds ||
+                document.Current.Name != target.Title ||
                 VisibleBounds() != viewport || turn.VisibleBounds(viewport) != message) return false;
             double position, size;
             GetScrollState(out position, out size);
-            return ScrollPosition == position && viewSize == size && ClearBounds(Bounds, sentence, word) == Bounds &&
+            return ScrollPosition == position && viewSize == size &&
                 Native.GetForegroundWindow() == target.Window;
+        }
+        catch (Exception error) { if (!ProviderUnavailable(error)) throw; return false; }
+    }
+
+    // Compare the completed answer itself, since line wrapping can change inside
+    // an otherwise stationary conversation. Missing ranges require fresh OCR.
+    internal bool CheckLayout(bool remember)
+    {
+        try
+        {
+            object provider;
+            if (!document.TryGetCurrentPattern(TextPattern.Pattern, out provider)) return false;
+            var range = turn.Body((TextPattern)provider);
+            if (range == null) return false;
+            string text = range.GetText(32001);
+            if (string.IsNullOrEmpty(text) || text.Length > 32000) return false;
+            var lines = range.GetBoundingRectangles();
+            if (lines == null || lines.Length == 0) return false;
+            if (remember)
+            {
+                capturedText = text;
+                capturedLines = lines;
+                return true;
+            }
+            return capturedText == text && capturedLines != null && capturedLines.SequenceEqual(lines);
         }
         catch (Exception error) { if (!ProviderUnavailable(error)) throw; return false; }
     }
@@ -266,6 +295,16 @@ internal sealed class ScreenshotViewport
             this.readAloud = readAloud;
             authorId = author.GetRuntimeId();
             footerId = readAloud.GetRuntimeId();
+        }
+
+        internal TextPatternRange Body(TextPattern text)
+        {
+            var start = text.RangeFromChild(author);
+            var end = text.RangeFromChild(copy);
+            if (start == null || end == null) return null;
+            start.MoveEndpointByRange(TextPatternRangeEndpoint.Start, start, TextPatternRangeEndpoint.End);
+            start.MoveEndpointByRange(TextPatternRangeEndpoint.End, end, TextPatternRangeEndpoint.Start);
+            return start;
         }
 
         internal bool Same(AssistantTurn other)

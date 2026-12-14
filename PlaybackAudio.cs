@@ -11,9 +11,11 @@ using System.Threading.Tasks;
 
 internal sealed class SpeechAudio
 {
+    internal const string Playing = "Reading";
     internal const int SampleRate = 24000;
     internal const int BytesPerSecond = SampleRate * 2;
     private readonly byte[] pcm;
+    internal void CopyTo(Action<byte[]> append) { append(pcm); }
 
     private SpeechAudio(byte[] pcm)
     {
@@ -182,6 +184,7 @@ internal sealed class SpeechAudio
 // Retains received samples so seeking and speed changes can reuse the same API response.
 internal sealed class SpeechBuffer
 {
+    internal FollowAlong.LocalTimeline LocalTiming;
     private readonly MemoryStream audio = new MemoryStream();
     private readonly int[] sectionOffsets;
     private int availableSections = 1;
@@ -300,7 +303,6 @@ internal static class SpeechLookahead
 
 internal sealed class PlaybackTransport : IDisposable
 {
-    internal const string ReadingActivity = "Reading";
     private delegate Task<int> ReadPcm(byte[] buffer, int offset, int count, CancellationToken token);
     private const int ChunkSize = SpeechAudio.BytesPerSecond / 10;
     private readonly Action<string, bool> activity;
@@ -333,6 +335,10 @@ internal sealed class PlaybackTransport : IDisposable
     internal bool IsPaused { get { return paused; } }
 
     internal int SectionCount { get { return source == null ? 0 : source.SectionCount; } }
+    internal int NavigationSection
+    {
+        get { return source == null ? -1 : requestedSection ?? source.SectionAt(CurrentPosition); }
+    }
 
     internal double PlayedSeconds { get { return CurrentPosition / (double)SpeechAudio.BytesPerSecond; } }
 
@@ -381,7 +387,7 @@ internal sealed class PlaybackTransport : IDisposable
     internal void MoveSection(int direction)
     {
         if (source == null) return;
-        int target = (requestedSection ?? source.SectionAt(CurrentPosition)) + direction;
+        int target = NavigationSection + direction;
         if (target < 0 || target >= source.SectionCount) return;
         if (paused)
         {
@@ -438,7 +444,7 @@ internal sealed class PlaybackTransport : IDisposable
                 {
                     output.Resume();
                     paused = false;
-                    activity(PlaybackTransport.ReadingActivity, true);
+                    activity(SpeechAudio.Playing, true);
                 }
             }
             else
@@ -535,7 +541,7 @@ internal sealed class PlaybackTransport : IDisposable
             output.Write(bytes, filled);
             if (starting)
             {
-                activity(PlaybackTransport.ReadingActivity, true);
+                activity(SpeechAudio.Playing, true);
                 if (firstSound != null) ObserveFirstSound(output, token);
             }
             filled = 0;

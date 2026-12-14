@@ -121,6 +121,9 @@ internal static class SavedTableCheck
     private static object Lookup(Assembly reader, string id, bool hosted)
     {
         Type application = reader.GetType("ReplyReader", true);
+        var lookup = application.GetMethod("FindReply", Instance);
+        if (lookup == null || lookup.GetParameters().Length != 5)
+            throw new Exception("Update the saved-table fixture for the current reply lookup.");
         if (!hosted)
         {
             // The portable check covers the same turn selector and narration shaper, without
@@ -150,7 +153,13 @@ internal static class SavedTableCheck
             // resident, which would register global shortcuts and start the native bridge.
             var app = FormatterServices.GetUninitializedObject(application);
             application.GetField("activeReply", Instance).SetValue(app, active);
-            var result = application.GetMethod("FindReply", Instance).Invoke(app, new object[] { window.Handle, timeout.Token, null });
+            var chat = reader.GetType("ChatTarget", true);
+            var target = chat.GetMethod("Capture", Static).Invoke(null, new object[] {
+                window.Handle, Enum.Parse(reader.GetType("ClaudePane"), "None") });
+            if (target == null) throw new Exception("Could not identify the synthetic Codex target.");
+            var document = chat.GetProperty("Document", Instance).GetValue(target, null);
+            if (document == null) throw new Exception("Missing click-time document.");
+            var result = lookup.Invoke(app, new object[] { window.Handle, timeout.Token, target, document, null });
             var type = result.GetType();
             if (!Equals(type.GetField("Source", Instance).GetValue(result), "saved-title") ||
                 !Equals(type.GetField("EarlierReply", Instance).GetValue(result), true) ||
@@ -186,7 +195,7 @@ internal static class SavedTableCheck
             foreach (var section in sections)
                 foreach (var chunk in (IEnumerable<string>)speech.GetMethod("Passages", Static).Invoke(null, new object[] { section }))
                     ((Task)speech.GetMethod("StreamAsync", Instance).Invoke(voice, new object[] {
-                        chunk, (Action<byte[]>)(ignored => {}), CancellationToken.None, null, null })).GetAwaiter().GetResult();
+                        chunk, (Action<byte[]>)(ignored => {}), CancellationToken.None, null, null, null })).GetAwaiter().GetResult();
         }
         var scripts = new List<string>();
         foreach (var script in wire.Scripts)

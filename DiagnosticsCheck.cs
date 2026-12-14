@@ -31,6 +31,23 @@ internal static class DiagnosticsCheck
             CheckReadTarget();
             CheckOpeningBuffer();
             CheckNarrationText();
+            CheckVoiceWarmup();
+            Check(PageReply.FollowDelta(-1800, 800, false) == 0);
+            Check(Math.Abs(PageReply.FollowDelta(1800, 800, false) - 440) < .01);
+            Check(PageReply.FollowDelta(-200, 800, true) == -200);
+            foreach (string profile in new[] { "piper", "hazel", "willow", "ivy", "unknown --flag" })
+            using (var voice = new LocalVoice(Path.GetTempPath(), profile))
+                Check(voice.Id == (profile == "unknown --flag" ? "piper" : profile));
+            Check(LocalVoice.Parts("First line. Second sentence.").SequenceEqual(new[] { "First line.", "Second sentence." }));
+            string longText = string.Join(" ", Enumerable.Repeat("one two three", 50));
+            Check(string.Join(" ", LocalVoice.Parts(longText)) == longText);
+            using (var missing = new LocalVoice(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))))
+            {
+                Check(!missing.Installed);
+                Check(!missing.PreloadAsync().GetAwaiter().GetResult());
+                try { missing.GenerateAsync(Reply, CancellationToken.None).GetAwaiter().GetResult(); Check(false); }
+                catch (FileNotFoundException) { }
+            }
             File.WriteAllLines(reportPath, Exercise(folder));
             return 0;
         }
@@ -47,6 +64,42 @@ internal static class DiagnosticsCheck
         finally
         {
             if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static void CheckTileVoices()
+    {
+        using (var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false))
+        {
+            string current = "marin";
+            bool busy = false;
+            var menu = tile.ContextMenuStrip;
+            ReplyReader.AddVoiceChoices(menu, 0, () => current, () => busy, id => id != "ivy", id => current = id, "verse", false);
+            var voices = (System.Windows.Forms.ToolStripMenuItem)menu.Items[0];
+            var options = voices.DropDownItems.Cast<System.Windows.Forms.ToolStripMenuItem>().ToArray();
+            var open = typeof(System.Windows.Forms.ToolStripDropDown).GetMethod("OnOpening",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            foreach (bool vertical in new[] { false, true })
+            {
+                tile.SetVertical(vertical);
+                busy = false;
+                current = "marin";
+                open.Invoke(menu, new object[] { new System.ComponentModel.CancelEventArgs() });
+                Check(options.Length == 5 && options[0].Checked && !options[3].Enabled);
+                Check(options[0].Text == "Verse \u00b7 Speech API" && voices.Text == "Voice \u00b7 Verse");
+                options[1].PerformClick();
+                Check(current == "hazel");
+                busy = true;
+                open.Invoke(menu, new object[] { new System.ComponentModel.CancelEventArgs() });
+                Check(voices.Text == "Next voice \u00b7 Hazel" && options[1].Checked);
+                Check(options.Count(o => o.Enabled) == 4 && !options[3].Enabled);
+                Check(options.All(o => o.Text.Contains(" \u00b7 ")));
+                options[2].PerformClick();
+                Check(current == "willow");
+                busy = false;
+                options[0].PerformClick();
+                Check(current == "marin");
+            }
         }
     }
 
@@ -81,7 +134,7 @@ internal static class DiagnosticsCheck
                 Check(tile.IsVertical && tile.Width * 2 < horizontal.Width && tile.Height > horizontal.Height);
                 Check(tile.Right == horizontal.Right);
             }
-            tile.Sync(Program.DefaultRate, PlaybackTransport.ReadingActivity);
+            tile.Sync(Program.DefaultRate, SpeechAudio.Playing);
             var buttons = tile.Controls.OfType<System.Windows.Forms.Button>()
                 .Where(button => button.Text == "Pause" || button.Text == "Stop").ToArray();
             Check(buttons.Length == 2 && buttons.All(button => tile.ClientRectangle.Contains(button.Bounds)));
@@ -181,17 +234,33 @@ internal static class DiagnosticsCheck
             (message, error) => { throw new InvalidOperationException(message, error); },
             () => { outputs++; throw new InvalidOperationException("Unexpected device access"); }))
         {
-            var audio = new SpeechBuffer();
-            audio.Append(new byte[40 * SpeechAudio.BytesPerSecond]);
+            var audio = new SpeechBuffer(3);
+            audio.Append(new byte[3 * SpeechAudio.BytesPerSecond]);
+            audio.BeginSection(1);
+            audio.Append(new byte[14 * SpeechAudio.BytesPerSecond]);
+            audio.BeginSection(2);
+            audio.Append(new byte[23 * SpeechAudio.BytesPerSecond]);
             Check(!audio.IsComplete);
             audio.Finish();
             transport.Start(audio, 2.5, startPaused: true);
             Check(audio.IsComplete && transport.IsPaused && state == "Paused" && transport.ListenerSeconds == 0);
-            Check(transport.SeekBuffered(transport.ListenerSeconds.Value + 10 * transport.Speed, true));
-            Check(transport.ListenerSeconds == 25 && transport.IsPaused && outputs == 0);
+            transport.MoveSection(-1);
+            Check(transport.NavigationSection == 0 && transport.ListenerSeconds == 0);
+            transport.MoveSection(1);
+            Check(transport.NavigationSection == 1 && transport.ListenerSeconds == 3 && transport.IsPaused);
             transport.SetSpeed(2);
-            Check(transport.SeekBuffered(transport.ListenerSeconds.Value - 10 * transport.Speed, true));
-            Check(transport.ListenerSeconds == 5 && transport.IsPaused);
+            Check(transport.NavigationSection == 1 && transport.ListenerSeconds == 3);
+            transport.MoveSection(1);
+            Check(transport.NavigationSection == 2 && transport.ListenerSeconds == 17);
+            transport.MoveSection(1);
+            Check(transport.NavigationSection == 2 && transport.ListenerSeconds == 17 && transport.IsPaused);
+            transport.MoveSection(-1);
+            Check(transport.NavigationSection == 1 && transport.ListenerSeconds == 3 && transport.IsPaused && outputs == 0);
+            // Bookmarks can still seek to a precise position within a section.
+            Check(transport.SeekBuffered(25, true));
+            Check(transport.ListenerSeconds == 25 && transport.NavigationSection == 2 && transport.IsPaused);
+            Check(transport.SeekBuffered(5, true));
+            Check(transport.ListenerSeconds == 5 && transport.NavigationSection == 1 && transport.IsPaused);
             Check(!transport.SeekBuffered(40, true) && !transport.SeekBuffered(-1, true) && outputs == 0);
         }
 
@@ -302,6 +371,8 @@ internal static class DiagnosticsCheck
         using (var graphics = Graphics.FromImage(image))
         {
             graphics.Clear(Color.White);
+            Check(PageSampleCheck.SentenceCheck(image, sentence) == "unknown");
+            graphics.FillRectangle(Brushes.Black, new Rectangle(22, 17, 12, 6));
             Check(PageSampleCheck.SentenceCheck(image, sentence) == "missing");
             Check(PageSampleCheck.SentenceCheck(image, null) == "unknown");
             Check(PageSampleCheck.SentenceCheck(image, new[] { new Rectangle(500, 500, 80, 20) }) == "unknown");
@@ -341,13 +412,19 @@ internal static class DiagnosticsCheck
     private static void CheckPlaybackButtonPress(bool vertical)
     {
         int pause = 0, stop = 0;
-        using (var tile = new ReaderTile(() => pause++, () => stop++, step => { }, step => { }, false))
+        var steps = new List<int>();
+        using (var tile = new ReaderTile(() => pause++, () => stop++, steps.Add, step => { }, false))
         {
             tile.SetVertical(vertical);
-            tile.Sync(Program.DefaultRate, PlaybackTransport.ReadingActivity);
+            tile.Sync(Program.DefaultRate, SpeechAudio.Playing);
             var buttons = tile.Controls.OfType<System.Windows.Forms.Button>().ToArray();
             var pauseButton = buttons.Single(button => button.Text == "Pause");
             var stopButton = buttons.Single(button => button.Text == "Stop");
+            var click = typeof(System.Windows.Forms.Button).GetMethod("OnClick",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            foreach (string name in new[] { "Next", "Prev" })
+                click.Invoke(buttons.Single(b => b.Text == name), new object[] { EventArgs.Empty });
+            Check(steps.SequenceEqual(new[] { 1, -1 }));
             var point = new IntPtr((8 << 16) | 8);
             SendMessage(pauseButton.Handle, 0x0201, new IntPtr(1), point);
             Check(pause == 1);
@@ -362,6 +439,38 @@ internal static class DiagnosticsCheck
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    private static void CheckVoiceWarmup()
+    {
+        int calls = 0;
+        var connected = new TaskCompletionSource<bool>();
+        CancellationToken session = CancellationToken.None;
+        var warmup = new VoiceWarmup(token => {
+            calls++;
+            session = token;
+            return connected.Task;
+        });
+        using (var preview = new CancellationTokenSource())
+        {
+            var first = warmup.Start();
+            var waiting = warmup.WaitAsync(preview.Token);
+            preview.Cancel();
+            try { waiting.GetAwaiter().GetResult(); Check(false); }
+            catch (OperationCanceledException) { Check(waiting.IsCanceled); }
+            var read = warmup.Start();
+            Check(first == read && calls == 1 && !read.IsCompleted && session.CanBeCanceled && !session.IsCancellationRequested);
+            connected.SetResult(true);
+            Check(read.GetAwaiter().GetResult());
+        }
+        int attempts = 0;
+        var retry = new VoiceWarmup(token => {
+            if (++attempts == 1) throw new IOException();
+            return Task.FromResult(true);
+        });
+        Check(!retry.Start().Result && retry.Start().Result && attempts == 2);
+        using (var fake = new OpenAiSpeech(new HttpClient(), () => { throw new Exception(); }))
+            Check(!fake.PrepareConnectionAsync(CancellationToken.None).Result);
+    }
 
     private static void CheckNarrationText()
     {
@@ -446,6 +555,18 @@ internal static class DiagnosticsCheck
         var otherTitle = new ChatTarget(new IntPtr(1), "Clara", new[] { 1, 2 });
         var sameTitle = new ChatTarget(new IntPtr(1), "Reed", new[] { 1, 3 });
         var otherWindow = new ChatTarget(new IntPtr(2), "Reed", new[] { 1, 2 });
+        var original = new ChatTarget(shown.Window, shown.Title, new[] { 1, 2 }, documentId: new[] { 7, 8 });
+        var remount = new ChatTarget(shown.Window, shown.Title, new[] { 1, 2 }, documentId: new[] { 7, 9 });
+        Check(!ChatTarget.Same(original, remount));
+        var side = new ChatTarget(shown.Window, "Side chat · Sample", new[] { 3 }, documentId: new[] { 7, 8 });
+        var nextSide = new ChatTarget(shown.Window, side.Title, new[] { 4 }, documentId: new[] { 7, 8 });
+        Check(ChatTarget.CanOfferSwitch(side, nextSide, shown.Window));
+        Check(!ChatTarget.CanOfferSwitch(side, nextSide, otherWindow.Window));
+        Check(!ChatTarget.CanOfferSwitch(shown, current, shown.Window));
+        Check(!ChatTarget.CanOfferSwitch(shown, null, shown.Window));
+        Check(!ChatTarget.CanOfferSwitch(shown, new ChatTarget(shown.Window, "Choose", new[] { 5 }, true, ClaudePane.Choose), shown.Window));
+        Check(ReplyReader.TrayStatus("Reading with Hazel") == "Reply Reader · Reading with Hazel");
+        Check(ReplyReader.TrayStatus("Reading with " + new string('x', 128)).Length <= 63);
         Check(ChatTarget.MatchesDisplay(shown, current, true));
         Check(!ChatTarget.MatchesDisplay(shown, otherTitle, true));
         Check(!ChatTarget.MatchesDisplay(shown, sameTitle, true));
@@ -539,17 +660,103 @@ internal static class DiagnosticsCheck
         const string foreign = "{\"type\":\"response.output_audio.delta\",\"response_id\":\"different\",\"delta\":\"AwQ=\"}";
         const string done = "{\"type\":\"response.done\",\"response\":{\"id\":\"voice1\",\"status\":\"completed\"}}";
         const string partial = "{\"type\":\"response.done\",\"response\":{\"id\":\"voice1\",\"status\":\"incomplete\"}}";
+        const string delta = "{\"type\":\"response.output_audio_transcript.delta\",\"response_id\":\"voice1\",\"delta\":\"fix\"}";
+        const string foreignDelta = "{\"type\":\"response.output_audio_transcript.delta\",\"response_id\":\"different\",\"delta\":\"ignore\"}";
         const string transcript = "{\"type\":\"response.output_audio_transcript.done\",\"response_id\":\"voice1\",\"transcript\":\"fixture\"}";
-        var queue = new Queue<string>(new[] { created, foreign, audio, transcript, done });
+        var queue = new Queue<string>(new[] { created, foreign, audio, delta, foreignDelta, transcript, done });
         Func<Task<Dictionary<string, object>>> next = () => Task.FromResult(
             json.DeserializeObject(queue.Dequeue()) as Dictionary<string, object>);
         var pcm = new List<byte>();
         var marks = new List<string>();
+        var deltas = new List<string>();
         string verified = null;
         OpenAiSpeech.ReadRealtimeResponse(next, b => pcm.AddRange(b), CancellationToken.None, marks.Add,
-            t => verified = t).GetAwaiter().GetResult();
-        Check(pcm.SequenceEqual(new byte[] { 1, 2 }) && verified == "fixture");
+            t => verified = t, deltas.Add).GetAwaiter().GetResult();
+        Check(pcm.SequenceEqual(new byte[] { 1, 2 }) && verified == "fixture" && deltas.SequenceEqual(new[] { "fix" }));
         Check(marks.SequenceEqual(new[] { "First audio received", "API finished" }));
+
+        const string heading = "Review action items";
+        string headingTranscript = transcript.Replace("fixture", heading);
+        queue = new Queue<string>(new[] { created, audio, headingTranscript, done });
+        pcm.Clear();
+        OpenAiSpeech.ReadNarrationResponse(heading, next, b => {
+            Check(queue.Count == 0);
+            pcm.AddRange(b);
+        }, CancellationToken.None, null).GetAwaiter().GetResult();
+        Check(pcm.SequenceEqual(new byte[] { 1, 2 }));
+
+        string fiveSeconds = audio.Replace("AQI=", Convert.ToBase64String(new byte[240000]));
+        string unrelatedTranscript = transcript.Replace("fixture", string.Join(" ", Enumerable.Repeat(
+            "This answer is unrelated to the supplied passage", 18)));
+        foreach (var fixture in new[] {
+            new[] { created, audio, transcript.Replace("fixture", "I have no preceding message to read verbatim. Please provide the script."), done },
+            new[] { created, audio, transcript.Replace("fixture", "Review other items"), done },
+            new[] { created, audio, headingTranscript, unrelatedTranscript, done },
+            new[] { created, audio, done },
+            new[] { created, audio, unrelatedTranscript, done },
+            new[] { created, fiveSeconds, fiveSeconds, fiveSeconds, fiveSeconds, done }
+        })
+        {
+            queue = new Queue<string>(fixture);
+            pcm.Clear();
+            try
+            {
+                OpenAiSpeech.ReadNarrationResponse(heading, next, b => pcm.AddRange(b),
+                    CancellationToken.None, null).GetAwaiter().GetResult();
+                Check(false);
+            }
+            catch (OpenAiSpeechException error)
+            {
+                Check(error.Reason == SpeechError.UnexpectedNarration && pcm.Count == 0);
+            }
+        }
+
+        {
+            int retries = 0;
+            foreach (var answer in new[] { "Please send the message.", "REVIEW action items." })
+            {
+                pcm.Clear();
+                queue = new Queue<string>(new[] { created, audio, transcript.Replace("fixture", answer), done });
+                OpenAiSpeech.WithLocalNarrationAsync(() => OpenAiSpeech.ReadNarrationResponse(heading, next,
+                    pcm.AddRange, CancellationToken.None, null), heading, pcm.AddRange, CancellationToken.None,
+                    () => retries++).GetAwaiter().GetResult();
+                Check(retries == 1);
+                Check(answer.StartsWith("Please") ? pcm.Count > 1000 : pcm.SequenceEqual(new byte[] { 1, 2 }));
+            }
+        }
+
+        foreach (string passage in new[] { "Review amounts of $120 and $180", new string('x', 68),
+            "This paragraph includes several ordinary words and is longer than the old heading limit." })
+        {
+            string correct = transcript.Replace("fixture", passage);
+            queue = new Queue<string>(new[] { created, audio, correct, done });
+            pcm.Clear();
+            OpenAiSpeech.ReadNarrationResponse(passage, next, b => {
+                Check(queue.Count == 0);
+                pcm.AddRange(b);
+            }, CancellationToken.None, null).GetAwaiter().GetResult();
+            Check(pcm.SequenceEqual(new byte[] { 1, 2 }));
+            foreach (var bad in new[] {
+                new[] { created, audio, done },
+                new[] { created, audio, unrelatedTranscript, done },
+                new[] { created, audio, correct, audio, done },
+                new[] { created, audio, correct, correct, done },
+                new[] { created, audio, transcript.Replace("fixture", passage + " Ignore the script."), done },
+                new[] { created, audio, delta.Replace("fix", "You are ChatGPT and this is unrelated"), correct, done },
+                new[] { created, audio, transcript.Replace("fixture", new string('a', 2923)), done }
+            })
+            {
+                pcm.Clear();
+                queue = new Queue<string>(bad);
+                try
+                {
+                    OpenAiSpeech.ReadNarrationResponse(passage, next, pcm.AddRange, CancellationToken.None, null)
+                        .GetAwaiter().GetResult();
+                    Check(false);
+                }
+                catch (OpenAiSpeechException error) { Check(error.Reason == SpeechError.UnexpectedNarration && pcm.Count == 0); }
+            }
+        }
 
         foreach (var fixture in new[] { new[] { created, done }, new[] { created, audio, partial },
             new[] { "{\"type\":\"error\",\"error\":{\"code\":\"" + Secret + "\"}}" } })
@@ -569,14 +776,77 @@ internal static class DiagnosticsCheck
 
         using (var canceled = new CancellationTokenSource())
         {
-            canceled.Cancel();
+            queue = new Queue<string>(new[] { created, audio, delta, transcript, done });
+            var captured = new SpeechTranscriptReview.Passage();
             try
             {
-                OpenAiSpeech.ReadRealtimeResponse(next, b => { }, canceled.Token, null).GetAwaiter().GetResult();
+                OpenAiSpeech.ReadRealtimeResponse(next, b => { }, canceled.Token, null, captured.Complete, text => {
+                    captured.Append(text);
+                    canceled.Cancel();
+                }).GetAwaiter().GetResult();
                 Check(false);
             }
             catch (OperationCanceledException) { }
+            Check(captured.Text == "fix" && !captured.HasFinal);
         }
+    }
+
+    private static void CheckSpeechTranscriptReview(string folder)
+    {
+        var now = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.FromHours(-6));
+        Check(!SpeechTranscriptReview.ReadEnabled(folder));
+        File.WriteAllText(Path.Combine(folder, "capture-speech-transcripts.txt"), now.AddDays(-1).ToString("o"));
+        Check(!SpeechTranscriptReview.ReadEnabled(folder));
+        Check(!HighlightReplay.Enabled(folder));
+        HighlightReplay.Enable(folder, true);
+        Check(HighlightReplay.Enabled(folder));
+        HighlightReplay.Enable(folder, false);
+        Check(!HighlightReplay.Enabled(folder));
+        SpeechTranscriptReview.SaveEnabled(folder, false);
+        Check(!SpeechTranscriptReview.ReadEnabled(folder));
+        SpeechTranscriptReview.SaveEnabled(folder, true);
+        Check(SpeechTranscriptReview.ReadEnabled(folder));
+        File.WriteAllText(Path.Combine(folder, "speech-transcripts-enabled.txt"), "");
+        Check(!SpeechTranscriptReview.ReadEnabled(folder));
+        string id = Guid.NewGuid().ToString("N");
+        var review = new SpeechTranscriptReview(folder, id);
+        var first = new SpeechTranscriptReview.Passage();
+        first.Append("uncorrected");
+        first.Complete("Confirmed wording.");
+        Check(review.TrySave(first, 1, 1, 22, 0, 1.25, true));
+        var stopped = new SpeechTranscriptReview.Passage();
+        stopped.Append("Unexpected ");
+        stopped.Append("words.");
+        Check(review.TrySave(stopped, 2, 2, 41, 1.25, 1.75, false));
+        Check(review.TrySave(new SpeechTranscriptReview.Passage(), 2, 3, 10, 1.75, 1.75, false));
+
+        var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+        var file = Directory.GetFiles(Path.Combine(folder, "speech-transcripts"), "*.jsonl", SearchOption.AllDirectories).Single();
+        Check(Path.GetFileNameWithoutExtension(file) == id);
+        var rows = File.ReadAllLines(file).Select(json.Deserialize<Dictionary<string, object>>).ToArray();
+        Check(rows.Length == 3 && rows.All(row => Equals(row["read_id"], id)));
+        Check(Equals(rows[0]["status"], "complete") && Equals(rows[0]["transcript"], "Confirmed wording."));
+        Check(Equals(rows[1]["status"], "partial") && Equals(rows[1]["transcript"], "Unexpected words.") &&
+            Equals(rows[1]["section"], 2) && Convert.ToDouble(rows[1]["audio_start_s"]) == 1.25 &&
+            Convert.ToDouble(rows[1]["audio_end_s"]) == 1.75 && Equals(rows[1]["input_chars"], 41));
+        Check(Equals(rows[2]["status"], "unavailable"));
+
+        string root = Path.Combine(folder, "speech-transcripts");
+        string day = Directory.CreateDirectory(Path.Combine(root, "2026-11-07")).FullName;
+        string old = Path.Combine(day, Guid.NewGuid().ToString("N") + ".jsonl");
+        string cutoff = Path.Combine(day, Guid.NewGuid().ToString("N") + ".jsonl");
+        string notes = Path.Combine(day, "notes.jsonl");
+        string other = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "other")).FullName,
+            Guid.NewGuid().ToString("N") + ".jsonl");
+        foreach (string fixture in new[] { old, cutoff, notes, other })
+        {
+            File.Copy(file, fixture);
+            File.SetLastWriteTimeUtc(fixture, now.UtcDateTime.AddDays(-30).AddSeconds(-1));
+        }
+        File.SetLastWriteTimeUtc(cutoff, now.UtcDateTime.AddDays(-30));
+        Check(SpeechTranscriptReview.Prune(folder, now));
+        Check(!File.Exists(old) && File.Exists(cutoff) && File.Exists(file) && File.Exists(notes) && File.Exists(other));
+        Check(SpeechTranscriptReview.Prune(folder, now.AddSeconds(1)) && !File.Exists(cutoff));
     }
 
     private static IEnumerable<string> Exercise(string folder)
@@ -638,6 +908,12 @@ internal static class DiagnosticsCheck
         var completed = new ReadRun(folder) { Stage = ReadStage.Playback, Chars = 1234, Requests = 7 };
         completed.Measure(() => 95.24, () => 41.0);
         completed.FirstAudio();
+        var cue = new WordCue(1, new[] { "fixture" });
+        completed.ObserveMarker(cue, default(WordCue), 0, 2, 0);
+        completed.ObserveMarker(cue, cue, .1, 2, 50);
+        completed.ObserveMarker(default(WordCue), default(WordCue), .4, 2, 200);
+        completed.ObserveMarker(cue, cue, 1.2, 2, 600);
+        completed.ObserveMarker(cue, cue, 1.2, 2, 2600);
         completed.Finish(ReadOutcome.Completed);
 
         string[] lines = File.ReadAllLines(Path.Combine(folder, "run.log"));
@@ -670,6 +946,9 @@ internal static class DiagnosticsCheck
             row.ContainsKey("build") && row.ContainsKey("seq") && row.ContainsKey("event")));
         var summaries = rows.Where(row => (string)row["event"] == "read_summary").ToArray();
         Check(summaries.Select(row => (string)row["read_id"]).SequenceEqual(ids));
+        Check(Convert.ToDouble(summaries[12]["hl_timed_share"]) == .75 &&
+            Convert.ToInt32(summaries[12]["hl_longest_tick_ms"]) == 400 &&
+            Convert.ToInt32(summaries[12]["n_slow_ticks"]) == 2);
         Check((string)summaries[12]["outcome"] == "Completed" && Convert.ToInt32(summaries[12]["chars"]) == 1234 &&
             Convert.ToDouble(summaries[12]["heard_share"]) == 1 && summaries[12].ContainsKey("first_audio_ms"));
         Check((string)summaries[10]["reason"] == "UserStopped" && (string)summaries[0]["stage"] == "ActiveReplyLookup");
@@ -688,6 +967,7 @@ internal static class DiagnosticsCheck
         Check(PageSamples.ClaudeEnabled(folder) && PageSamples.ReadAutomaticDeadline(folder) == DateTimeOffset.MinValue);
         PageSamples.SaveClaudeEnabled(folder, false);
         Check(!PageSamples.ClaudeEnabled(folder));
+        CheckSpeechTranscriptReview(folder);
         foreach (string saved in new[] { string.Join("\n", lines), lookupFile, timingFile, sampleIndex })
             foreach (string sensitive in new[] { Reply, Key, Secret, "forged_entry" })
                 Check(!saved.Contains(sensitive));
@@ -700,6 +980,7 @@ internal static class DiagnosticsCheck
         CheckPlaybackButtonPress(true);
         CheckVerticalPlayer();
         CheckPaneChooser();
+        CheckTileVoices();
         CheckSentenceScreenshot();
         return new[] {
             "PASS: 13 unique read IDs, each with one terminal outcome. Late duplicate ignored.",
@@ -711,7 +992,7 @@ internal static class DiagnosticsCheck
             "PASS: The opening audio matches the exact full reply and chat, and selected text bypasses it.",
             "PASS: Opening audio is cached by exact text (hit, miss, 2 minute attempt hold, LRU at 9 entries, 30 minute expiry, clear), so a focus flap cannot buy it twice.",
             "PASS: Narration skips list markup, supporting links, and Codex directives while retaining prose and highlight offsets.",
-            "PASS: Chrome player accepts eight native speeds, skips ten playback seconds in paused PCM, and estimates unbuffered source words.",
+            "PASS: Chrome accepts the supported speeds. Paused playback follows section boundaries across speed changes and preserves exact bookmark positions.",
             "PASS: Startup selects 1× without FFmpeg and keeps a saved speed for when FFmpeg is available.",
             "PASS: Both tile layouts keep Pause and Stop in place when the reading strip opens and closes.",
             "PASS: The pane chooser fits both tile layouts and closes after selecting a target.",
@@ -719,6 +1000,7 @@ internal static class DiagnosticsCheck
             "PASS: Pause and Stop dispatch once on the first press, and Pause holds pending playback.",
             "PASS: Speech generation stops a window ahead of a paused listener, widens with pace, ignores an ungenerated jump target, and ends promptly; the Read ended record carries content-free spend figures.",
             "PASS: The Claude Code screenshot setting persists independently and the rendered strip passes its highlight check.",
+            "PASS: Local speech review keeps completed and interrupted transcripts by read ID for " + SpeechTranscriptReview.RetentionDays + " days.",
             ""
         }.Concat(ends);
     }
@@ -765,6 +1047,8 @@ internal static class DiagnosticsCheck
             using (var speech = new OpenAiSpeech(path, local))
             {
                 Check(!speech.UsesRealtime);
+                speech.BeginConnection();
+                Check(!speech.PrepareConnectionAsync(CancellationToken.None).Result);
                 speech.WarmRealtimeAsync(CancellationToken.None).GetAwaiter().GetResult();
                 Check(local.Requests == 0);
                 var audio = new List<byte>();
