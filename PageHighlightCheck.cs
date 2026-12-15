@@ -73,6 +73,7 @@ internal static class PageHighlightCheck
             !PageReply.CanPrepare(1700, 1200, () => false) && !PageReply.CanPrepare(3000, 1200, () => true) &&
             !PageReply.CanPrepare(1200, 1200, null));
         Check(results, "Native narration reads table headers and values in order, preserving figures and ignoring formatting.", CleanNarration);
+        Check(results, "Draft headers stay silent and body highlights retain their original positions.", DraftHeaders);
         Check(results, "Narration keeps integrated link labels and action items, and skips only supporting citations.", LinkNarration);
         Check(results, "Only a unique short gap between two exact word pairs gets estimated timing.", () => {
             var gap = new ScriptGap("Please check red green blue before lunch.");
@@ -399,6 +400,27 @@ internal static class PageHighlightCheck
     private static void Check(List<string> results, string name, Func<bool> test)
     {
         results.Add((test() ? "PASS: " : "FAIL: ") + name);
+    }
+
+    private static bool DraftHeaders()
+    {
+        const string body = "Please confirm the balance.";
+        foreach (string header in new[] {
+            "**To** Alex Reed\\\n**Cc** Blair Lane\\\n**Subject** Re: Please confirm  \n\n",
+            "To: Alex Reed\r\nCc: Blair Lane\r\nBcc: Casey Park\r\nSubject: Please confirm\r\n",
+            "To Alex Reed\u2028Cc Blair Lane\u2028Subject Re: Please confirm\u2028",
+            "**To:** Alex Reed\n\n**Subject:** Please confirm\n\n",
+            "To\tAlex Reed\nSubject\tPlease confirm\n" })
+        {
+            string draft = header + body;
+            string mask = ReadingSections.MaskRenderedMarkers(draft);
+            if (!ReadingSections.Split(draft, true).SequenceEqual(new[] { body }) ||
+                mask.Length != draft.Length || mask.IndexOf("Please", StringComparison.Ordinal) != header.Length ||
+                !ReadingSections.MaskRenderedMarkers(draft, true).Contains("Alex") ||
+                !string.Join(" ", ReadingSections.Split(draft, false)).Contains("Alex")) return false;
+        }
+        const string prose = "To confirm, read this.\n\nSubject to approval, we can proceed.";
+        return ReadingSections.Split(prose, true).Count == 2;
     }
 
     private static bool LinkNarration()

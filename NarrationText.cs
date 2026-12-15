@@ -36,9 +36,10 @@ internal static class NarrationText
 
     // Alternating original lines and line breaks. The predicates are indexed by logical row.
     internal static string[] ProjectLines(string text, bool keepFences, out bool[] tableRows,
-        bool filterTableCitations = false)
+        bool filterTableCitations = false, bool skipDraftHeaders = false)
     {
         string[] lines = LineBreak.Split(Ellipsis.Replace(text ?? "", Blank));
+        if (skipDraftHeaders) MaskDraftHeaders(lines);
         tableRows = new bool[(lines.Length + 1) / 2];
         for (int i = 0; i < lines.Length; i += 2)
         {
@@ -65,6 +66,42 @@ internal static class NarrationText
             i = last;
         }
         return lines;
+    }
+
+    private static readonly Regex DraftField = new Regex(
+        @"^(?:>\s*|[-*]\s+)?(?:\*\*|__)?(to|cc|bcc|subject)(?:\*\*|__)?(?:\s*:(?:\*\*|__)?\s*|\s+)(?=\S)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    // Require a cluster of distinct fields. A line like "To confirm..." or
+    // "Subject to approval" by itself is prose. Keep original UIA offsets.
+    private static void MaskDraftHeaders(string[] lines)
+    {
+        int first = -1, last = -1, fields = 0;
+        string fence = null;
+        for (int i = 0; i <= lines.Length + 1; i += 2)
+        {
+            string line = i < lines.Length ? lines[i].Trim() : null;
+            if (line == "") continue;
+            if (line != null && (line.StartsWith("```", StringComparison.Ordinal) || line.StartsWith("~~~", StringComparison.Ordinal)))
+            {
+                if (fence == null) fence = line.Substring(0, 3);
+                else if (line.StartsWith(fence, StringComparison.Ordinal)) fence = null;
+            }
+            var match = fence == null && line != null ? DraftField.Match(line) : Match.Empty;
+            string name = match.Groups[1].Value.ToLowerInvariant();
+            int field = name == "to" ? 1 : name == "cc" ? 2 : name == "bcc" ? 4 : name == "subject" ? 8 : 0;
+            if (field != 0 && !line.StartsWith("Subject to ", StringComparison.OrdinalIgnoreCase) && (fields & field) == 0)
+            {
+                if (first < 0) first = i;
+                last = i;
+                fields |= field;
+                if (field != 8) continue;
+            }
+            if (last > first)
+                for (int j = first; j <= last; j += 2) lines[j] = new string(' ', lines[j].Length);
+            first = last = -1;
+            fields = 0;
+        }
     }
 
     private static string Blank(Match match) { return new string(' ', match.Length); }

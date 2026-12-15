@@ -130,9 +130,9 @@ Turning these options off stops new capture. The reader cleans up transcripts an
 
 ### Chrome
 
-The preview 5 ZIP includes extension 1.7.6. The source here includes 1.7.8, which skips recognizable greetings, signatures and footnotes when reading Gmail messages. Select text to hear a specific passage.
+The preview 5 ZIP includes extension 1.7.6. The source here includes 1.7.8, which skips recognizable greetings, signatures and footnotes when reading Gmail messages. Select text to hear a specific passage. Automatic reads in Codex and Claude also skip grouped email draft headers such as To, Cc and Subject.
 
- The extension asks for site access across HTTP and HTTPS pages so it can find articles and selected text. Jira and Confluence page detection in this preview uses standard Atlassian Cloud addresses ending in `.atlassian.net`.
+The extension asks for site access across HTTP and HTTPS pages so it can find articles and selected text. Jira and Confluence page detection in this preview uses standard Atlassian Cloud addresses ending in `.atlassian.net`.
 
 1. From PowerShell in the extracted folder, run `.\chrome\Install-ChromeReader.ps1`. It stages the extension and registers the connection to the reader for your Windows user.
 2. In Chrome open **Manage extensions**, enable **Developer mode**, choose **Load unpacked**, and select the folder printed by the script.
