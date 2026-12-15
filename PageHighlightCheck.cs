@@ -451,6 +451,15 @@ internal static class PageHighlightCheck
             new[] { "## [Summary](D:/summary.md)", "Summary" },
             new[] { "Confirmed.\n\n### References\n\n- " + report + "\n- [Read the guide](D:/guide.md)\n\n## Follow-up\nCall Ana.",
                     "Confirmed.\nFollow-up\nCall Ana." },
+            new[] { "Ready. [View report](D:/report.md)", "Ready." },
+            new[] { "Ready.\n\n[Open sheet](D:/sheet.md) · [Download PDF](D:/file.pdf)", "Ready." },
+            new[] { "Complete (see [View details](D:/file.md)).", "Complete." },
+            new[] { "Approved — [Case file](D:/case.md)", "Approved" },
+            new[] { "Use [the packet](D:/packet.md). [View receipt](D:/receipt.md)", "Use the packet." },
+            new[] { "Use [the packet](D:/packet.md). [Receipt](D:/receipt.md)", "Use the packet." },
+            new[] { "See [View report](D:/report.md)", "See View report" },
+            new[] { "## Next steps\n[Open report](D:/report.md)", "Next steps\nOpen report" },
+            new[] { "[Open report](D:/report.md)", "Open report" },
             new[] { "Next step. [Open the report](D:/report.md).", "Next step. Open the report." },
             new[] { "- [Review the proposal](D:/proposal.md).", "Review the proposal." },
             new[] { "## Action items\n- [ ] [The budget packet](D:/budget.md)", "Action items\nThe budget packet" },
@@ -476,6 +485,11 @@ internal static class PageHighlightCheck
             !ReadingSections.Split(table, false).Last().Contains("May quote") ||
             !ReadingSections.MaskRenderedMarkers(table, true).Contains("May quote")) return false;
         if (string.Join(" ", ReadingSections.Split(report, false)) != "Windows and Chrome test results") return false;
+        const string buttons = "Done. View report\r\nNext paragraph.";
+        var button = new[] { Tuple.Create(6, 11) };
+        string filtered = NarrationLinks.Mask(buttons, button);
+        if (filtered.Contains("View report") || filtered.IndexOf("Next", StringComparison.Ordinal) != 19 ||
+            NarrationLinks.Mask(buttons, button, selected: true) != buttons) return false;
         const string wrapped = "Complete. Windows and Chrome\ntest results";
         var wrap = new[] { Tuple.Create(10, wrapped.Length - 10) };
         if (NarrationLinks.Mask(wrapped, wrap).Trim() != "Complete." ||

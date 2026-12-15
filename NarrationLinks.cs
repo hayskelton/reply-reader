@@ -26,6 +26,7 @@ internal static class NarrationLinks
     private static readonly Regex EndOfThought = new Regex(@"[.!?。！？][\s""'”’)\]*_~]*$");
     private static readonly Regex Abbreviation = new Regex(@"(?:\b(?:[a-z]\.){2,}|\b(?:dr|mr|mrs|ms|prof|st|vs|fig|no)\.)\s*$", RegexOptions.IgnoreCase);
     private static readonly Regex Suffix = new Regex(@"\uE142(?:[ \t.,:;·•|)\](*_~\-–—/&]|\band\b|\uE142)*$", RegexOptions.IgnoreCase);
+    private static readonly Regex DetachedSeparator = new Regex(@"[ \t]+[·•|–—][ \t]*$");
     private static readonly Regex LinkAfterStop = new Regex(@"[.!?。！？][\s""'”’)\]*_~]*(?<link>\uE142)");
     private static readonly Regex Parenthetical = new Regex(
         @"\((?<intro>[ \t]*(?:(?:see(?:\s+also)?|cf\.?|" + Cue + @")\s*[:.,]?\s*)?)\uE142" +
@@ -93,17 +94,23 @@ internal static class NarrationLinks
                 }
             }
 
-            foreach (Match citation in Parenthetical.Matches(full))
+            foreach (Match citation in Parenthetical.Matches(allLinks))
             {
                 bool explicitCue = citation.Groups["intro"].Value.Trim().Length > 0;
                 bool trailing = !Regex.IsMatch(full.Substring(citation.Index + citation.Length), @"[\p{L}\p{N}\uE142\uE143]");
                 if (explicitCue || trailing) Blank(result, line.Index + citation.Index, citation.Length);
             }
-            var tail = Suffix.Match(full);
+            // "View report" can be a navigation label. Keep an actual instruction,
+            // checklist item or link-only reply, but skip detached buttons after prose.
+            bool detached = sourceSuffix.Success && !EndOfThought.IsMatch(sourceSuffix.Value) &&
+                (ClosesStatement(lead) || DetachedSeparator.IsMatch(lead) || LinkAfterStop.IsMatch(sourceSuffix.Value) ||
+                 (standaloneItem && i > 0 && !ListItem.IsMatch(full) &&
+                  !InlineContinuation(outline, line, lines, i, full, sourceSuffix)));
+            var tail = detached ? sourceSuffix : Suffix.Match(full);
             if (!tail.Success) continue;
             int tailStart = tail.Index;
             string before = full.Substring(0, tailStart);
-            if (keepStandaloneLinks && !ClosesStatement(before))
+            if (!ClosesStatement(before))
             {
                 // The last word of a sentence may itself be a link. Keep it
                 // when a separate group of citations follows the sentence.
@@ -117,7 +124,10 @@ internal static class NarrationLinks
             bool standalone = Layout.IsMatch(ListItem.Replace(before, ""));
             if (standalone && InlineContinuation(outline, line, lines, i, full, tail)) continue;
             int firstLink = line.Index + tailStart;
-            if (standalone || ClosesStatement(before))
+            var separator = DetachedSeparator.Match(before);
+            if (!standalone && separator.Success && !NeedsObject.IsMatch(before.Substring(0, separator.Index + 1)))
+                Blank(result, line.Index + separator.Index, full.Length - separator.Index);
+            else if (standalone || ClosesStatement(before))
                 Blank(result, standalone ? line.Index : firstLink, standalone ? full.Length : full.Length - tailStart);
             else if ((sourceNames.Contains(firstLink) && !NeedsObject.IsMatch(before)) ||
                 (numericNotes.Contains(firstLink) && before.Length != 0 && char.IsLetterOrDigit(before[before.Length - 1])))
