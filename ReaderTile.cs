@@ -49,6 +49,13 @@ internal sealed class ReaderTile : Form
     private readonly IconButton readButton;
     private readonly IconButton pinButton;
     private readonly Label paceLabel;
+    // Child windows paint independently of the form. Present the countdown
+    // and source together so the cleared background never flashes between ticks.
+    private sealed class StatusRow : Control
+    {
+        internal StatusRow() { DoubleBuffered = true; }
+    }
+
     private readonly Control statusRow;
     private readonly IconButton switchButton;
     private readonly IconButton projectChatButton;
@@ -194,7 +201,7 @@ internal sealed class ReaderTile : Form
         hide.ForeColor = SecondaryInk;
         hide.AccessibleName = "Hide floating tile";
 
-        statusRow = new Control { AccessibleRole = AccessibleRole.StaticText };
+        statusRow = new StatusRow { AccessibleRole = AccessibleRole.StaticText };
         statusRow.Paint += PaintStatus;
         Place(statusRow, 90, 8, 145, 41, new Rectangle(5, 116, 74, 77));
 
@@ -366,7 +373,7 @@ internal sealed class ReaderTile : Form
         FitContent();
     }
 
-    private void RefreshProgress()
+    internal void RefreshProgress()
     {
         if (activity == "Ready to read" || activity == "Needs attention") return;
         int[] current = readProgress == null ? null : readProgress();
@@ -374,10 +381,12 @@ internal sealed class ReaderTile : Form
         int next = current == null ? -1 : current[0] >= 0 ? current[0] : count == sectionCount ? section : -1;
         string time = remainingTime == null ? "" : remainingTime() ?? "";
         if (count == sectionCount && next == section && time == countdown) return;
+        bool repaint = time != countdown || time.Length == 0;
         countdown = time;
         sectionCount = count;
         section = next;
-        UpdateStatus();
+        UpdateProgressDescription();
+        if (repaint) statusRow.Invalidate();
     }
 
     private void UpdateStatus()
@@ -428,15 +437,7 @@ internal sealed class ReaderTile : Form
         else if (targetState == ReadTargetState.Unverified) statusText = "Checking reply";
         else statusText = "Checking…";
 
-        sectionText = idle || sectionCount == 0 || section < 0 ? "" :
-            (section + 1).ToString(CultureInfo.InvariantCulture) + "/" + sectionCount.ToString(CultureInfo.InvariantCulture);
-        string label = statusText + (statusSource.Length == 0 ? "" : " · " + statusSource);
-        statusRow.AccessibleName = label;
-        statusRow.AccessibleDescription = label + (readyNote.Length == 0 ? "" : ", " + readyNote) +
-            (sectionText.Length == 0 ? "" : ", section " + sectionText) +
-            (countdown.Length == 0 ? "" : ", " + countdown + " remaining") +
-            (problemRemedy != null && idle ? "\n" + problemRemedy : "") +
-            (preflightText != null && idle && problemHeadline == null ? "\n" + preflightText : "");
+        UpdateProgressDescription();
 
         switchButton.Text = switchTitle == null ? "" : IsVertical ? "Read new" : "Read " + switchTitle + " instead";
         switchButton.AccessibleName = switchTitle == null ? "" : "Read " + switchTitle + " instead";
@@ -446,6 +447,20 @@ internal sealed class ReaderTile : Form
         remedy.Invalidate();
         statusRow.Invalidate();
         Invalidate(new Rectangle(0, 0, ClientSize.Width, Scale(4)));
+    }
+
+    private void UpdateProgressDescription()
+    {
+        bool idle = activity == "Ready to read" || activity == "Needs attention";
+        sectionText = idle || sectionCount == 0 || section < 0 ? "" :
+            (section + 1).ToString(CultureInfo.InvariantCulture) + "/" + sectionCount.ToString(CultureInfo.InvariantCulture);
+        string label = statusText + (statusSource.Length == 0 ? "" : " · " + statusSource);
+        if (statusRow.AccessibleName != label) statusRow.AccessibleName = label;
+        statusRow.AccessibleDescription = label + (readyNote.Length == 0 ? "" : ", " + readyNote) +
+            (sectionText.Length == 0 ? "" : ", section " + sectionText) +
+            (countdown.Length == 0 ? "" : ", " + countdown + " remaining") +
+            (problemRemedy != null && idle ? "\n" + problemRemedy : "") +
+            (preflightText != null && idle && problemHeadline == null ? "\n" + preflightText : "");
     }
 
     private void PaintStatus(object sender, PaintEventArgs args)

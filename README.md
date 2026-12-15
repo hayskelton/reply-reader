@@ -2,11 +2,11 @@
 
 Reply Reader reads completed replies aloud in Codex and the **Code** tab of Claude Desktop on Windows. Follow the highlighted word on the page or in the floating player. You can also read selected text in other Windows apps. The optional Chrome extension supports selections, articles, Gmail, Google Docs, Jira and Confluence.
 
-[Download Windows preview 4](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.4) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
+[Download Windows preview 5](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.5) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
 
 ## First read on Windows
 
-1. Download `ReplyReader-0.1.0-preview.4-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
+1. Download `ReplyReader-0.1.0-preview.5-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
 2. Choose a voice. For **Hazel**, follow [Local voices](#local-voices). No API key is needed. For the default **Marin** voice, copy `.env.example` to `.env.local` beside `Codex Reply Reader.exe` and add your [OpenAI API project key](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key) after `OPENAI_API_KEY=`. API billing applies. You can also [configure a compatible speech service](#hosted-speech-api-or-local-neural-model). Keep `.env.local` private.
 3. Open `Codex Reply Reader.exe`. Open **…** on the tile and choose **Voice**. During playback or a pause, **Next voice** saves your choice for the following read. Jumping to another section keeps the current voice.
 4. Bring a completed reply into view in Codex or Claude Code, then press **Read** or **Ctrl+Shift+F9**. Try sample text first. Press the shortcut again to pause or resume. **Ctrl+Shift+F10** stops playback.

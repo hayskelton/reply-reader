@@ -409,6 +409,37 @@ internal static class DiagnosticsCheck
         }
     }
 
+    private static void CheckCountdown(bool vertical)
+    {
+        string time = "~10:00";
+        using (var tile = new ReaderTile(() => { }, () => { }, step => { }, step => { }, false,
+            remainingTime: () => time))
+        {
+            tile.SetVertical(vertical);
+            tile.SetReadTarget("Web article", ReadTargetState.Reading);
+            tile.Sync(Program.DefaultRate, SpeechAudio.Playing);
+            var row = tile.Controls.Cast<System.Windows.Forms.Control>().Single(c => c.AccessibleName == "Reading · Web article");
+            Check(tile.Handle != IntPtr.Zero && row.Handle != IntPtr.Zero);
+            int tileChanges = 0, rowChanges = 0;
+            tile.Invalidated += (s, e) => tileChanges++;
+            row.Invalidated += (s, e) => rowChanges++;
+            foreach (string next in new[] { "~9:59", "9:58", "9:57", "0:00" })
+            {
+                time = next;
+                int before = rowChanges;
+                tile.RefreshProgress();
+                Check(row.AccessibleDescription.Contains(next + " remaining") && rowChanges > before);
+                Check(tileChanges == 0);
+                int after = rowChanges;
+                tile.RefreshProgress();
+                Check(rowChanges == after);
+            }
+            var buffered = typeof(System.Windows.Forms.Control).GetProperty("DoubleBuffered",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Check((bool)buffered.GetValue(row, null));
+        }
+    }
+
     private static void CheckPlaybackButtonPress(bool vertical)
     {
         int pause = 0, stop = 0;
@@ -979,6 +1010,8 @@ internal static class DiagnosticsCheck
         CheckPlaybackButtonPress(false);
         CheckPlaybackButtonPress(true);
         CheckVerticalPlayer();
+        CheckCountdown(false);
+        CheckCountdown(true);
         CheckPaneChooser();
         CheckTileVoices();
         CheckSentenceScreenshot();
