@@ -17,7 +17,7 @@
   document.documentElement.querySelector(':scope > button[data-rr-return-word]')?.remove();
   const GMAIL_BODY = '.a3s, [data-message-id] [data-message-body]';
   const GMAIL_MESSAGE = '[data-message-id], [data-legacy-message-id], .adn';
-  const GMAIL_EXTRAS = '.gmail_signature, [data-smartmail="gmail_signature"], .moz-signature, #Signature, .gmail_quote, .gmail_attr, .gmail_extra, .yahoo_quoted, blockquote[type="cite"]';
+  const GMAIL_EXTRAS = 'footer, [role="contentinfo"], [role="doc-noteref"], [role="doc-footnote"], [role="doc-endnotes"], .footnotes, .MsoFootnoteText, .MsoFootnoteReference, .gmail_signature, [data-smartmail="gmail_signature"], .moz-signature, #Signature, .gmail_quote, .gmail_attr, .gmail_extra, .yahoo_quoted, blockquote[type="cite"]';
   const JIRA_DESCRIPTION = '[data-testid="issue.views.field.rich-text.description"], [data-testid="issue.views.field.rich-text.description-content"], [data-testid="issue-description"], #description-val';
   const JIRA_CONTENT = '.ak-renderer-document, [data-testid="renderer"], [data-node-type="document"]';
   const JIRA_COMMENT = '[data-testid*="comment-body"], [data-testid*="comment-content"], .action-body';
@@ -75,6 +75,17 @@
     return BLOCK.test(style.display) || el.matches(CELL) || el.tagName === 'BR';
   }
 
+  function mailGreetingLength(value) {
+    const greeting = /^(?:hi|hello|hey|dear|greetings|good (?:morning|afternoon|evening))\b/i.exec(value);
+    if (greeting) {
+      const rest = value.slice(greeting[0].length);
+      const address = /^(?:,? (?:team|everyone|all|there|folks|friends|[\p{Lu}][\p{L}’'-]*)(?: (?:and |& )?[\p{Lu}][\p{L}’'-]*){0,3})?(?:\s*[,!:—–.-](?:\s+|$)|$)/u.exec(rest);
+      if (address) return greeting[0].length + address[0].length;
+    }
+    // A bare name can also be the subject of a sentence. Require direct address.
+    return /^(?!(?:Reminder|Important|Note|Update|Action|Question|Summary|Details|Today|Tomorrow|Yesterday|First|Next|Also|However|Finally|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b)\p{Lu}[\p{L}’'-]*(?: \p{Lu}[\p{L}’'-]*)?[,:\u2014](?:$| +(?=(?:[Yy]ou|[Yy]our|[Cc]an you|[Cc]ould you|[Ww]ould you|[Pp]lease)\b))/u.exec(value)?.[0].length || 0;
+  }
+
   function mailFooterLines(lines, tableLines) {
     // A contact directory may legitimately contain "Regards", a street, an
     // unsubscribe link, or a phone number. Only the surrounding prose can start a footer.
@@ -100,7 +111,11 @@
     const quote = values.findIndex((value, i) =>
       /^(?:-+\s*(?:original message|forwarded message)\s*-+|begin forwarded message:|on .{3,300} wrote:)$/i.test(value) ||
       (/^from:\s+\S/i.test(value) && values.slice(i + 1, i + 5).filter(v => /^(?:sent|date|to|subject):\s+\S/i.test(v)).length >= 2));
-    const end = quote < 0 ? values.length : quote;
+    // Fine print can span many paragraphs after a signature. Find its start
+    // before looking backwards for the sender's contact block.
+    const notes = values.findIndex((v,i) => i > 0 && (/^(?:(?:footnotes|endnotes)\s*:?$|[†‡]|confidentiality (?:notice|statement|disclaimer)\b)/i.test(v) ||
+      (/^\*\S/.test(v) && values.slice(Math.max(0,i-8),i).some(line => signoff.test(line) || contact(line)))));
+    const end = Math.min(quote < 0 ? values.length : quote, notes < 0 ? values.length : notes);
     for (let i = end; i < values.length; i++) ignored.add(i);
     let start = 0;
     // Each P.S. starts fresh prose, including when it follows a signature block.
@@ -115,12 +130,19 @@
       // beside a name/title, or a recognized closing. Never drop lone prose by keyword.
       for (let i = next - 1; i >= start; i--) {
         if (ignored.has(i)) continue;
-        if (signoff.test(values[i]) || values[i] === '--') {
+        const inline = values[i].match(/^([^,]{1,32}), (.{1,75})$/);
+        if (signoff.test(values[i]) || values[i] === '--' ||
+            (inline && signoff.test(inline[1]) && identity(inline[2]))) {
           closing = true;
           first = i;
           break;
         }
-        if (contact(values[i])) { contacts++; first = i; continue; }
+        // A linked domain or credential can occupy its own line in Gmail.
+        if (contact(values[i]) || /^[a-z] [+\d(][\d(). x-]{6,}\d$/i.test(values[i]) ||
+            /^(?:.{1,55}\s[|·]\s)?[\w.-]+\.[a-z]{2,}$/i.test(values[i])) {
+          contacts++; first = i; continue;
+        }
+        if (contacts && /^, *[A-Z]{2,6}$/.test(values[i])) { first = i; continue; }
         if (identity(values[i]) && !postscript.test(values[i])) { identities++; first = i; continue; }
         break;
       }
@@ -128,7 +150,8 @@
       const lead = values[first - 1] || '';
       const introduced = /:\s*$/.test(lead) ||
         /\b(?:call|contact|reach|e-?mail|send|ship|mail|deliver|visit|meet|write)\b.*\b(?:at|to|via|below|here|address|number)\s*[.:]?$/i.test(lead);
-      if (!introduced && (closing && (contacts || identities) || contacts && (identities || contacts > 1)))
+      const signedName = identities === 1 && /^(?:thanks|thank you)\b/i.test(lead) && /\s/.test(values[first]);
+      if (!introduced && (closing && (first > start || contacts || identities) || signedName || contacts && (identities || contacts > 1)))
         for (let i = first; i < next; i++) ignored.add(i);
       start = next;
     }
@@ -139,7 +162,9 @@
   // space replaces an ellipsis, and each line break keeps the original paragraph.
   function filterNarration(original, sourceSegments, site, automatic, tableLines) {
     const lines = [...original.matchAll(/[^\n]+/g)];
-    const ignored = automatic && site === 'gmail' ? mailFooterLines(lines,tableLines) : new Set();
+    const mail = automatic && site === 'gmail';
+    const ignored = mail ? mailFooterLines(lines,tableLines) : new Set();
+    const greeting = mail && !tableLines.has(0) && lines.length ? mailGreetingLength(lines[0][0]) : 0;
     const segments = [], snapshots = new Map();
     let text = '', cursor = 0;
     function appendField(field, sourceOffset, gap) {
@@ -169,9 +194,10 @@
     for (const [i, line] of lines.entries()) {
       if (ignored.has(i)) continue;
       let gap = '\n';
-      for (const field of line[0].matchAll(/[^\t]+/g)) {
+      const skip = i === 0 ? greeting : 0;
+      for (const field of line[0].slice(skip).matchAll(/[^\t]+/g)) {
         if (!/[\p{L}\p{N}]/u.test(field[0])) continue;
-        appendField(field[0], line.index + field.index, gap);
+        appendField(field[0], line.index + skip + field.index, gap);
         gap = '\t';
       }
     }

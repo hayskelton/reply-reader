@@ -14,7 +14,7 @@ const basicCells = ['Zone','Units','West','17'];
 function testBody(surface) {
     // The report is a presentation table containing both actual narrative and nested tabular data.
     const content = '<table><tr><td><table role="presentation"><tr><td>' +
-        '<p id="intro">' + intro + '</p><p><a href="#report">Review the full report</a> before Friday.</p>' +
+        '<p id="intro">' + (surface === 'gmail' ? 'Hi Jordan, ' : '') + intro + '</p><p><a href="#report">Review the full report</a> before Friday.</p>' +
         '<table><thead><tr><th id="ledger-heading">Cost center</th><th>Allocation<button>Sort column</button></th></tr></thead>' +
         '<tfoot><tr><td>Net change</td><td>$425.00</td></tr></tfoot>' +
         '<tbody><tr><th scope="row" id="data-cell">Dispatch</th><td id="amount">$731.45<span hidden>Archived amount</span></td></tr>' +
@@ -178,7 +178,7 @@ module.exports = async function testNarration({surface, page, worker, send, same
         selection.removeAllRanges();
         selection.addRange(range);
     });
-    sameText((await send({type:'rr.capture'})).text, [intro,action,...ledgerCells].join(' '));
+    sameText((await send({type:'rr.capture'})).text, (surface === 'gmail' ? 'Hi Jordan, ' : '') + [intro,action,...ledgerCells].join(' '));
     for (const [id,cell] of [['data-cell','Dispatch'],['aria-count','1,892'],['plain-cell','West']]) {
         await selectNode(page,'#' + id);
         const chosen = await send({type:'rr.capture'});
@@ -204,6 +204,22 @@ module.exports = async function testNarration({surface, page, worker, send, same
         }
         await page.evaluate(() => getSelection().removeAllRanges());
         for (const [html, expected] of [
+            ['<p>Good morning, Jordan!</p><p>Please verify Friday.</p><div>Thanks!</div>' +
+                '<div>Alex Reed, CPA</div><div>Example Group | example.test</div><div>t 555-010-5555</div>' +
+                '<p>†This is a disclosure.</p><p>*Services provided by Example.</p><p>Additional fine print.</p>',
+                'Please verify Friday.'],
+            ['<p>Keep the meeting.</p><p>Thanks!</p><div>Alex Reed</div><div>, CPA</div><div>Team Lead</div>' +
+                '<div>Example Group</div><div>example.test</div><div>t 555-010-5555</div><p>†Disclosure</p>', 'Keep the meeting.'],
+            ['<p>Jordan, you have the latest report.</p><p>Thank you for checking this.</p><div>Alex Reed</div>',
+                'you have the latest report. Thank you for checking this.'],
+            ['<div>Dear team,</div><div>Please call today.</div><div>Best,</div><div class="gmail_signature">Alex</div>',
+                'Please call today.'],
+            ['<p>Hello! Please send 5 m<sup>2</sup>.<sup role="doc-noteref">1</sup></p>' +
+                '<div role="doc-footnote">1. Hidden note.</div><footer>Company details</footer>', 'Please send 5 m2.'],
+            ['<p>Hi Alex, check the total.</p><p>Best, Alex</p><p>Footnotes:</p><div>1. Details.</div>', 'check the total.'],
+            ['<p>Thanks!</p>', 'Thanks!'],
+            ['<div>Good morning meetings are rare.</div><div>* Keep this request.</div><div>Thanks for helping.</div>',
+                'Good morning meetings are rare. * Keep this request. Thanks for helping.'],
             ['<div>Send the check to:</div><div>123 Main Street</div><div>Dallas, TX 75201</div>',
                 'Send the check to: 123 Main Street Dallas, TX 75201'],
             ['<div>First update.</div><div>--</div><div>Please call me tomorrow.</div>',
