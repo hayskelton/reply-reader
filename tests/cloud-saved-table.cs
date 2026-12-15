@@ -95,7 +95,17 @@ internal static class SavedTableCheck
             }
             else if (method == "thread/turns/list")
             {
-                result = (string)args["itemsView"] == "full" ? History((string)args["threadId"]) : (object)new { data = new object[0] };
+                if ((string)args["itemsView"] != "summary")
+                    throw new InvalidOperationException("Full tool history can exceed the reader's JSON limit.");
+                // Exercise paging past unfinished work. The separate highlight lookup
+                // does not pass a cursor and should not establish a recent match.
+                object cursor;
+                if (!args.TryGetValue("cursor", out cursor)) result = new { data = new object[0] };
+                else if (cursor == null) result = new {
+                    data = new[] { new { status = "inProgress", items = new object[0] } }, nextCursor = "older"
+                };
+                else if (Equals(cursor, "older")) result = History((string)args["threadId"]);
+                else throw new InvalidOperationException("Unexpected history cursor.");
             }
             else throw new InvalidOperationException("Unexpected RPC: " + method);
             output.WriteLine(Json.Serialize(new { id = requestId, result }));

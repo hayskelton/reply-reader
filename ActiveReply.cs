@@ -359,8 +359,10 @@ internal sealed class ActiveReply : IDisposable
         do
         {
             cancellation.ThrowIfCancellationRequested();
+            // Summary retains the final message and turn status without tool output
+            // and images, which can exceed the JSON limit even for a short reply.
             var history = Call(child, "thread/turns/list", new {
-                threadId = id, cursor = cursor, limit = 4, sortDirection = "desc", itemsView = "full"
+                threadId = id, cursor = cursor, limit = 4, sortDirection = "desc", itemsView = "summary"
             });
             string answer = NewestAnswer(history, ref newerTurnUnfinished);
             if (answer != null) return answer;
