@@ -4,11 +4,11 @@ Reply Reader reads completed replies aloud in Codex and the **Code** tab of Clau
 
 Automatic reads in Codex and Claude skip grouped email draft headers such as To, Cc and Subject. They also skip detached navigation links and citations while keeping links that complete a sentence. Select text to read a skipped link or header.
 
-[Download Windows preview 7](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.7) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
+[Download Windows preview 8](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.8) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
 
 ## First read on Windows
 
-1. Download `ReplyReader-0.1.0-preview.7-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
+1. Download `ReplyReader-0.1.0-preview.8-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
 2. Choose a voice. For **Hazel**, follow [Local voices](#local-voices). No API key is needed. For the default **Marin** voice, copy `.env.example` to `.env.local` beside `Codex Reply Reader.exe` and add your [OpenAI API project key](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key) after `OPENAI_API_KEY=`. API billing applies. You can also [configure a compatible speech service](#hosted-speech-api-or-local-neural-model). Keep `.env.local` private.
 3. Open `Codex Reply Reader.exe`. Open **…** on the tile and choose **Voice**. During playback or a pause, **Next voice** saves your choice for the following read. Jumping to another section keeps the current voice.
 4. Bring a completed reply into view in Codex or Claude Code, then press **Read** or **Ctrl+Shift+F9**. Try sample text first. Press the shortcut again to pause or resume. **Ctrl+Shift+F10** stops playback.
@@ -132,7 +132,7 @@ Turning these options off stops new capture. The reader cleans up transcripts an
 
 ### Chrome
 
-The preview 7 ZIP includes extension 1.7.8, which skips recognizable greetings, signatures and footnotes when reading Gmail messages. Select text to hear a specific passage.
+The preview 8 ZIP includes extension 1.7.8, which skips recognizable greetings, signatures and footnotes when reading Gmail messages. Select text to hear a specific passage.
 
 The extension asks for site access across HTTP and HTTPS pages so it can find articles and selected text. Jira and Confluence page detection in this preview uses standard Atlassian Cloud addresses ending in `.atlassian.net`.
 

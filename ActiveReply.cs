@@ -69,6 +69,15 @@ internal sealed class ChatTarget
             current.Pane != ClaudePane.Choose && !Same(playing, current);
     }
 
+    // A shortcut addresses the foreground chat, while a tile click addresses its label.
+    internal static bool CanRefreshShortcut(string trigger, ChatTarget shown, ChatTarget current, IntPtr foreground)
+    {
+        return trigger == "shortcut" && current != null && current.Window == foreground &&
+            !current.IsClaudeCode && (current.CodexPane == null || !current.CodexPane.IsSide) &&
+            (shown == null || (shown.Window == foreground && !shown.IsClaudeCode &&
+                (shown.CodexPane == null || !shown.CodexPane.IsSide) && shown.Title != current.Title));
+    }
+
     internal static bool MatchesDisplay(ChatTarget displayed, ChatTarget current, bool tileVisible)
     {
         if (!tileVisible || Same(displayed, current)) return true;

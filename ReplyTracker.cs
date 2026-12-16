@@ -29,6 +29,7 @@ internal sealed class ReplyTracker : IDisposable
         internal ReplyPixels Pixels;
         internal volatile ScreenshotWordMap Ocr;
         internal Rectangle OcrArea;
+        internal Action PublishOcr;
         internal long Witness = -1;
         internal volatile bool Changed;
         internal long LastOcr;
@@ -55,7 +56,7 @@ internal sealed class ReplyTracker : IDisposable
     private volatile Frame frame;
     private volatile bool stopped, legacy;
     private volatile HighlightReplay replay;
-    private int epoch, viewNumber, working, capturing;
+    private int epoch, viewNumber, working, capturing, recognizing;
     private long nextGeometry, nextPixels, nextRecovery;
     private int unbound, lastWord = int.MinValue;
     private string lastSource;
@@ -447,7 +448,9 @@ internal sealed class ReplyTracker : IDisposable
                 var writer = replay;
                 bool recording = writer != null && writer.NeedsImage(request.Tick);
                 bool capture = recording || (request.Samples != null && request.Samples.IsDue);
-                bool needOcr = (view.Ocr == null || area != view.OcrArea) &&
+                var publish = Interlocked.Exchange(ref view.PublishOcr, null);
+                if (publish != null) publish();
+                bool needOcr = Volatile.Read(ref recognizing) == 0 && (view.Ocr == null || area != view.OcrArea) &&
                     (view.LastOcr == 0 || now - view.LastOcr > 800);
                 bool initialize = view.Proof == null || !area.Contains(view.ProofArea);
                 bool extended = now - snapshot.Validated >= 70;
@@ -512,13 +515,31 @@ internal sealed class ReplyTracker : IDisposable
                     if (needOcr && active())
                     {
                         view.LastOcr = captured;
-                        var words = WindowsWordOcr.ReadHighlighted(image);
-                        if (words.Length == 0 || !active() || !pixels.Verified(crop) || !active()) return;
-                        var map = new ScreenshotWordMap(page.Sections, words, crop);
-                        if (!active()) return;
-                        view.OcrArea = area;
-                        view.Ocr = map;
-                        run.Count("tracker_ocr_maps");
+                        // Keep pixel checks running while Windows recognizes the isolated copy.
+                        // Only the serial observer can revalidate and publish a completed map.
+                        var copy = (Bitmap)image.Clone();
+                        var sections = page.Sections;
+                        Volatile.Write(ref recognizing, 1);
+                        Task.Run(() => {
+                            try
+                            {
+                                using (copy)
+                                {
+                                    if (!active()) return;
+                                    var words = WindowsWordOcr.ReadHighlighted(copy);
+                                    if (words.Length == 0 || !active()) return;
+                                    var map = new ScreenshotWordMap(sections, words, crop);
+                                    Interlocked.Exchange(ref view.PublishOcr, new Action(() => {
+                                        if (!active() || !pixels.Verified(crop) || !active()) return;
+                                        view.OcrArea = area;
+                                        view.Ocr = map;
+                                        run.Count("tracker_ocr_maps");
+                                    }));
+                                }
+                            }
+                            catch (Exception error) { run.Set("tracker_ocr_error", error.GetType().Name); }
+                            finally { Volatile.Write(ref recognizing, 0); }
+                        });
                     }
                 }
             }

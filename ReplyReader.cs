@@ -2391,8 +2391,18 @@ internal sealed partial class ReplyReader : ApplicationContext
                     return new ReplyLookupResult(null, failure: ReadReason.TargetChanged);
                 var targetTimer = Stopwatch.StartNew();
                 var current = CaptureCurrentTarget(out currentWindow, allowExposed: !tileVisible, requestedPane: requestedPane);
+                bool matches = ChatTarget.MatchesDisplay(shown, current, trustDisplay);
+                if (!matches && currentWindow == window && foreground == window &&
+                    ChatTarget.CanRefreshShortcut(trigger, shown, current, Native.GetForegroundWindow()))
+                {
+                    await Task.Delay(75, deadline.Token).ConfigureAwait(false);
+                    var confirmed = CaptureCurrentTarget(out currentWindow, requestedPane: requestedPane);
+                    matches = Native.GetForegroundWindow() == window && ChatTarget.Same(current, confirmed);
+                    current = confirmed;
+                    run.Set("shortcut_target_confirmed", matches);
+                }
                 run.Set("click_target_ms", targetTimer.ElapsedMilliseconds);
-                if (currentWindow != window || !ChatTarget.MatchesDisplay(shown, current, trustDisplay))
+                if (currentWindow != window || !matches)
                     return new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: current);
                 if (current != null && current.Pane == ClaudePane.Choose)
                     return new ReplyLookupResult(null, failure: ReadReason.ChooseClaudePane, target: current);
@@ -2546,6 +2556,12 @@ internal sealed partial class ReplyReader : ApplicationContext
             if (click != null) click.Set("lookup_body_ms", elapsed.ElapsedMilliseconds);
             elapsed.Restart();
             var after = CaptureCurrentTarget(out currentWindow, allowExposed, requestedPane);
+            if (click != null && target != null && after == null && currentWindow == window &&
+                Native.GetForegroundWindow() == window)
+            {
+                await Task.Delay(75, cancellation).ConfigureAwait(false);
+                after = CaptureCurrentTarget(out currentWindow, allowExposed, requestedPane);
+            }
             if (click != null) click.Set("lookup_after_ms", elapsed.ElapsedMilliseconds);
             if (result == null || currentWindow != window || !ChatTarget.Same(target, after))
                 return new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: after);
@@ -2645,6 +2661,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                 if (page != null && page.PreparedLayout != null) run.Set("preflight_layout", true);
                 run.Measure(() => audio.BufferedSeconds, () => playback.PlayedSeconds);
                 run.Stage = ReadStage.Playback;
+                var startTimer = Stopwatch.StartNew();
                 playback.Start(audio, ReaderPanel.PlaybackSpeed(rate), run.FirstAudio, () => {
                     run.Finish(ReadOutcome.Completed);
                     if (activeRun != run) return;
@@ -2652,6 +2669,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                         EndChromeRead(completed: true);
                     activeRun = null;
                 }, startPaused);
+                run.Set("playback_start_ms", startTimer.ElapsedMilliseconds);
                 if (activeRun != run) return;
                 followAudio = audio;
                 if (page != null) page.Sections = sections;

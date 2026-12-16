@@ -598,6 +598,11 @@ internal static class DiagnosticsCheck
         Check(!ChatTarget.CanOfferSwitch(shown, new ChatTarget(shown.Window, "Choose", new[] { 5 }, true, ClaudePane.Choose), shown.Window));
         Check(ReplyReader.TrayStatus("Reading with Hazel") == "Reply Reader · Reading with Hazel");
         Check(ReplyReader.TrayStatus("Reading with " + new string('x', 128)).Length <= 63);
+        Check(ChatTarget.CanRefreshShortcut("shortcut", shown, otherTitle, shown.Window));
+        Check(!ChatTarget.CanRefreshShortcut("tile", shown, otherTitle, shown.Window));
+        Check(!ChatTarget.CanRefreshShortcut("shortcut", shown, sameTitle, shown.Window));
+        Check(!ChatTarget.CanRefreshShortcut("shortcut", shown, otherTitle, otherWindow.Window));
+        Check(!ChatTarget.CanRefreshShortcut("shortcut", shown, null, shown.Window));
         Check(ChatTarget.MatchesDisplay(shown, current, true));
         Check(!ChatTarget.MatchesDisplay(shown, otherTitle, true));
         Check(!ChatTarget.MatchesDisplay(shown, sameTitle, true));
@@ -632,7 +637,7 @@ internal static class DiagnosticsCheck
         Check(OpenAiSpeech.Passages(lines).Count() > 1 && Squash(OpenAiSpeech.Passages(lines)) == Squash(new[] { lines }));
 
         // Include a word in each chunk to exercise surrogate-safe cuts of speakable text.
-        string run = "x" + string.Concat(Enumerable.Range(0, 2499).Select(i => i % 120 == 119 ? "xy" : "\uD83D\uDE00")) + "y";
+        string run = "x" + string.Concat(Enumerable.Range(0, 2499).Select(i => i % 120 == 119 ? "xy" : "\U0001D11E")) + "y";
         var pieces = OpenAiSpeech.Passages(run).ToList();
         Check(run.Length == 5000 && pieces.Count >= 5 && string.Concat(pieces) == run);
         Check(pieces.All(p => p.Length <= OpenAiSpeech.TargetPassageLength && !char.IsHighSurrogate(p[p.Length - 1]) &&

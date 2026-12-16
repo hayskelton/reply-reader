@@ -53,7 +53,63 @@ def finish(samples, rate, text, profile):
     return (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes() + bytes(pause * 48)
 
 
+def _runtime_directory():
+    """Prefer a newer registered Microsoft C++ runtime for this worker only."""
+    if sys.platform != "win32" or sys.maxsize <= 2**32:
+        return None
+    import ctypes as c
+    kernel = c.WinDLL("kernel32")
+    version = c.WinDLL("version")
+
+    def file_version(folder):
+        path = str(Path(folder) / "msvcp140.dll")
+        size = version.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return (0, 0)
+        buf = c.create_string_buffer(size)
+        info = c.POINTER(c.c_uint32)()
+        length = c.c_uint32()
+        if (version.GetFileVersionInfoW(path, 0, size, buf)
+                and version.VerQueryValueW(buf, "\\", c.byref(info), c.byref(length))
+                and length.value >= 16):
+            return info[2], info[3]
+        return (0, 0)
+
+    family = "Microsoft.VCLibs.140.00.UWPDesktop_8wekyb3d8bbwe"
+    count, size = c.c_uint32(), c.c_uint32()
+    args = c.byref(count), c.byref(size)
+    if kernel.GetPackagesByPackageFamily(family, args[0], None, args[1], None) != 122:
+        return None
+    names = (c.c_wchar_p * count.value)()
+    data = c.create_unicode_buffer(size.value)
+    if kernel.GetPackagesByPackageFamily(family, args[0], names, args[1], data):
+        return None
+    path = c.create_unicode_buffer(32768)
+    if not 0 < kernel.GetSystemDirectoryW(path, len(path)) < len(path):
+        return None
+    best, folder = file_version(path.value), None
+    for name in names:
+        if name and "_x64__" in name:
+            size.value = len(path)
+            if not kernel.GetPackagePathByFullName(name, c.byref(size), path):
+                candidate = file_version(path.value)
+                if candidate > best:
+                    best, folder = candidate, path.value
+    return folder
+
+
+_runtime_handle = None
+
+
 def load_timed():
+    global _runtime_handle
+    if _runtime_handle is None:
+        try:
+            folder = _runtime_directory()
+            if folder:
+                _runtime_handle = os.add_dll_directory(folder)
+        except (AttributeError, OSError):
+            pass  # Older Windows or no registered package. Use normal DLL search.
     import json
     import onnx
     import onnxruntime as ort

@@ -403,12 +403,12 @@ internal sealed partial class PageReply
         var layout = new Layout { Words = words, Sections = sectionIndex, View = viewport,
             Lines = VisibleBounds(ReadBounds(body), viewport) };
         if (layout.Lines.Length == 0) return null;
-        if (anchorsOnly && sectionIndex.Any(s => !s.HasWords))
+        if (sectionIndex.Any(s => !s.HasWords))
         {
             EnsureSpokenIndex();
             layout.Spoken = spokenWords;
             layout.SpokenSections = spokenSections;
-            layout.Ordered = words.OrderedReply(spokenWords);
+            layout.Ordered = words.OrderedReply(spokenWords) ?? words.PartialOrder(spokenWords);
         }
         layout.Spans = words.LayoutSpans(sectionIndex, layout.Spoken != null).ToArray();
         if (layout.Spans.Length == 0) return null;
@@ -1302,6 +1302,40 @@ internal sealed class PageWords
     // A small display label can break a full paragraph match. Only accept an
     // ordered map if every spoken token has the same position scanning from
     // both ends of this verified reply. Never split or change a printed value.
+    // A changed label can invalidate the full ordering. Preserve exact, unique
+    // three-word runs across short section boundaries. Never interpolate gaps.
+    private Dictionary<string, int> UniqueTriples()
+    {
+        var triples = new Dictionary<string, int>();
+        for (int i = 0; i + 2 < Count; i++)
+        {
+            string key = keys[i] + "\0" + keys[i + 1] + "\0" + keys[i + 2];
+            triples[key] = triples.ContainsKey(key) ? -1 : i;
+        }
+        return triples;
+    }
+
+    internal int[] PartialOrder(PageWords spoken)
+    {
+        var order = Enumerable.Repeat(-1, spoken.Count).ToArray();
+        var rendered = UniqueTriples();
+        foreach (var triple in spoken.UniqueTriples())
+        {
+            int i = triple.Value, j;
+            if (i < 0 || !rendered.TryGetValue(triple.Key, out j) || j < 0) continue;
+            for (int k = 0; k < 3; k++)
+            {
+                int p = j + k, s = i + k;
+                if (NumericSign(p) != spoken.NumericSign(s) ||
+                    (figures[p] == null ? null : figures[p].Value) !=
+                    (spoken.figures[s] == null ? null : spoken.figures[s].Value)) continue;
+                if (order[s] == -1) order[s] = p;
+                else if (order[s] != p) order[s] = -2;
+            }
+        }
+        return order;
+    }
+
     internal int[] OrderedReply(PageWords spoken)
     {
         if (spoken.Count < 3 || Count < spoken.Count) return null;

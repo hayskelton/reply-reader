@@ -581,10 +581,11 @@ internal sealed class PlaybackTransport : IDisposable
 
     private async Task PlayAtTempoAsync(SpeechBuffer audio, int offset, double pace, CancellationToken token)
     {
-        using (var process = SpeechAudio.StartTempo(pace))
+        using (var process = await Task.Run(() => SpeechAudio.StartTempo(pace), token))
         using (var feed = CancellationTokenSource.CreateLinkedTokenSource(token))
         using (token.Register(() => SpeechAudio.StopTransform(process)))
         {
+            token.ThrowIfCancellationRequested();
             Task write = FeedTempoAsync(audio, offset, process.StandardInput.BaseStream, feed.Token);
             Task<string> errors = process.StandardError.ReadToEndAsync();
             Exception failure = null;

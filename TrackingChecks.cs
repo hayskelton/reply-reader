@@ -112,6 +112,11 @@ internal static class TrackingChecks
     {
         const string script = "A gentle breeze moved through the orchard.";
         var speech = new PageWords(script);
+        var partial = new PageWords("A gentle wind moved through the orchard.").PartialOrder(speech);
+        if (partial[2] >= 0 || partial[3] != 3 || partial[6] != 6 ||
+            new PageWords(script + " " + script).PartialOrder(speech).Any(i => i >= 0) ||
+            new PageWords("We owe +500 today").PartialOrder(new PageWords("We owe -500 today"))[2] >= 0 ||
+            new PageWords("A gentle breeze gentle breeze moved").PartialOrder(speech)[1] >= 0) return false;
         var words = new PageWords("A gentle Preview breeze moved through the orchard.");
         var span = speech.IndexSections(new[] { script });
         var layout = new PageReply.Layout {

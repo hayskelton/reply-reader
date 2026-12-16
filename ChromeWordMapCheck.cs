@@ -7,7 +7,7 @@ internal static class ChromeWordMapCheck
         const string original = "📧 Update\r\n\r\n  Approve the draft. Then approve the final.  \r\n" +
             "The client’s note links to https://example.org.\n\nApproval is ready.\nApproval is ready.";
         var sections = ChromeWordMap.Sections(original);
-        if (sections.Count != 5) return false;
+        if (sections.Count != 5 || sections[0] != "Update") return false;
         var map = new ChromeWordMap(original, sections);
         int start, end, first, last;
         if (!map.Locate(0, new WordCue(100, new[] { "update" }), out start, out end, out first, out last) ||

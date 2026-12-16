@@ -31,7 +31,7 @@ internal sealed partial class PageReply
             if (Ordered != null && ordinal > 0 && ordinal <= span.End - span.Start)
             {
                 int index = span.Start + ordinal - 1;
-                if (Spoken.FindTimedWord(context, span, ordinal) == index) return Ordered[index];
+                if (Ordered[index] >= 0 && Spoken.FindTimedWord(context, span, ordinal) == index) return Ordered[index];
             }
             return Words.FindAnchoredWord(context, Spoken, span);
         }

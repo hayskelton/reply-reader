@@ -552,7 +552,7 @@ internal static class ClaudeLookupCheck
         if (Field(result, "Failure").ToString() != "None") throw new InvalidOperationException("The table reply did not resolve.");
         var sections = ((IEnumerable<string>)Field(result, "Sections")).ToArray();
         string expected = JiraProse + " Quarter Total Budget detail Q1 42 Q2 63 " + InlineDetail;
-        string spoken = System.Text.RegularExpressions.Regex.Replace(string.Join(" ", sections).Replace("\U0001F4C8", ""), @"\s+", " ").Trim();
+        string spoken = System.Text.RegularExpressions.Regex.Replace(string.Join(" ", sections), @"\s+", " ").Trim();
         if (spoken != expected) throw new InvalidOperationException("Unexpected synthetic narration: " + spoken);
         var page = Require(Field(result, "Page"), "table reply page");
         page.GetType().GetProperty("Sections", Instance).SetValue(page, sections, null);

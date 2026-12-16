@@ -72,6 +72,7 @@ internal static class PageHighlightCheck
             PageReply.CanPrepare(1199, 1200, () => false) && PageReply.CanPrepare(1700, 1200, () => true) &&
             !PageReply.CanPrepare(1700, 1200, () => false) && !PageReply.CanPrepare(3000, 1200, () => true) &&
             !PageReply.CanPrepare(1200, 1200, null));
+        Check(results, "Emoji stay silent while numbers and original word offsets survive.", SilentEmoji);
         Check(results, "Native narration reads table headers and values in order, preserving figures and ignoring formatting.", CleanNarration);
         Check(results, "Draft headers stay silent and body highlights retain their original positions.", DraftHeaders);
         Check(results, "Narration keeps integrated link labels and action items, and skips only supporting citations.", LinkNarration);
@@ -501,6 +502,24 @@ internal static class PageHighlightCheck
         return indexed.Length == raw.Length && !indexed.Contains("Review") && spans.Length == 2 && spans[1].HasWords &&
             words.At(spans[1].Start).Index == raw.LastIndexOf("Budget", StringComparison.Ordinal) &&
             ReadingSections.MaskRenderedMarkers(report, true).Contains("Windows and Chrome test results");
+    }
+
+    private static bool SilentEmoji()
+    {
+        const string icons = "\u2705\U0001F534\U0001F4C8\U0001F469\U0001F3FD\u200D\U0001F4BB\U0001F1FA\U0001F1F81\uFE0F\u20E3\u2764\uFE0F\u26A0\uFE0F";
+        const string body = "Pay $1,234.56 #4 * 2 = 8.";
+        string original = icons + "\r\nStart" + icons + body;
+        string expected = "Start " + body;
+        if (!OpenAiSpeech.Passages(original).SequenceEqual(new[] { expected }) ||
+            OpenAiSpeech.Passages(icons).Any() || ChromeWordMap.Sections(icons).Count != 0) return false;
+        foreach (bool automatic in new[] { true, false })
+        {
+            if (!ReadingSections.Split(original, automatic).SequenceEqual(new[] { expected })) return false;
+            string mask = ReadingSections.MaskRenderedMarkers(original, !automatic);
+            if (mask.Length != original.Length || mask.IndexOf("Pay", StringComparison.Ordinal) !=
+                original.IndexOf("Pay", StringComparison.Ordinal)) return false;
+        }
+        return NarrationText.ForVoice("A\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466B 3\uFE0F\u20E3 42%") == "A B 42%";
     }
 
     private static bool CleanNarration()
