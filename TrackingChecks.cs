@@ -317,6 +317,17 @@ internal static class TrackingChecks
             new Prediction(1, new WordCue(8, new[] { "morning", "the", "afternoon" })),
             new Prediction(1, new WordCue(9, new[] { "other", "unrelated", "text" }))
         };
+        if (!ReplyTracker.ProbeDue(125, 0, 60) || ReplyTracker.ProbeDue(100, 0, 85) ||
+            ReplyTracker.ProbeDue(901, 0, 820) || ReplyTracker.ProbeDue(200, 0, -1)) return false;
+        if (ReplyTracker.RefreshDelay(64, 210) != 0 || ReplyTracker.RefreshDelay(35, 20) != 35 ||
+            ReplyTracker.RefreshDelay(64, 110) != 10) return false;
+        // Start near the end of a long reply after switching back to it.
+        // No earlier row should take precedence over the current phrase.
+        var longSections = Enumerable.Repeat(sections[0], 150).Concat(sections).ToArray();
+        var longWords = new PageWords(string.Join("\n", longSections));
+        var tail = new PageReply.Layout { Words = longWords, Sections = longWords.IndexSections(longSections) };
+        var resumed = plan.Select(p => new Prediction(p.Section + 150, p.Cue)).ToArray();
+        if (!tail.Priorities(resumed).SequenceEqual(new[] { 1204, 1205, 1208 })) return false;
         if (!layout.Priorities(plan).SequenceEqual(new[] { 4, 5, 8 })) return false;
         layout.Positions[4] = new PageLocation { Word = new[] { new Rectangle(50, 5, 12, 12) } };
         if (!layout.Priorities(plan).SequenceEqual(new[] { 5, 8 })) return false;

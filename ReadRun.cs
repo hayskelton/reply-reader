@@ -61,6 +61,16 @@ internal sealed class ReadRun
 
     // Screen visibility sampled on playback ticks, independent of screenshot
     // verification. Exclude speech pauses and time spent outside the reader.
+    internal void SuspendMarkers()
+    {
+        lock (facts)
+        {
+            lastTick = -1;
+            previousTimed = missing = false;
+            gapMs = 0;
+        }
+    }
+
     internal void ObserveMarker(WordCue cue, WordCue visible, double seconds, double speed, long now)
     {
         lock (facts)

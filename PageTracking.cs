@@ -96,17 +96,22 @@ internal sealed partial class PageReply
         long until = retry.ElapsedMilliseconds + budget;
         Func<bool> timeLeft = () => active() && retry.ElapsedMilliseconds < until;
         int attempts = 0;
+        int first = plan.Length == 0 ? -1 :
+            previous.Resolve(plan[0].Section, plan[0].Cue.Context, plan[0].Cue.Ordinal);
         foreach (int i in previous.Priorities(plan))
         {
             if (!timeLeft() || attempts >= 12) break;
             long after;
-            if (retryAfter.TryGetValue(i, out after) && retry.ElapsedMilliseconds < after) continue;
+            if (retryAfter.TryGetValue(i, out after) &&
+                retry.ElapsedMilliseconds < after - (i == first ? 260 : 0)) continue;
             attempts++;
             var token = words.FigureAt(i) ?? words.At(i);
             var range = RangeAt(token);
             var area = VisibleBounds(ReadBounds(range), previous.View);
             if (area.Length == 0 || !area.All(box => previous.Lines.Any(row => row.IntersectsWith(box))))
             {
+                // A predicted word may reach the viewport before a long
+                // provider backoff expires. Retry the speaking word sooner.
                 retryAfter[i] = retry.ElapsedMilliseconds + 350;
                 continue;
             }
@@ -115,7 +120,9 @@ internal sealed partial class PageReply
             if (next == previous) next = previous.Fork();
             next.Positions[i] = new PageLocation { Word = area };
         }
-        if (attempts == 0 && timeLeft() && previous.SpanIndex < previous.Spans.Length)
+        // The sequential sweep starts at the top of the reply. Once speech
+        // has a plan, avoid spending its budget on earlier offscreen lines.
+        if (plan.Length == 0 && timeLeft() && previous.SpanIndex < previous.Spans.Length)
         {
             next = previous.Fork();
             int allowance = 6;

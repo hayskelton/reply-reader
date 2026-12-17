@@ -272,6 +272,36 @@ internal static class HostedTracker
             overlay.Hide();
             sentence.Hide();
             Call(tracker, "Suspend");
+            // Return at a different word. A suspended frame must be discarded,
+            // and the fresh layout must prioritize the live word.
+            if (!scrolling)
+            {
+                int target = words.Length / 2;
+                var box = data.boxes[target];
+                var center = new Point((int)view.X + box[0] + box[2] / 2, (int)view.Y + box[1] + box[3] / 2);
+                double position = (target + .25) * wordMs / 500.0;
+                var marker = Call(speech, "GetPageWordCue", position, 2.0, 0);
+                var resume = Stopwatch.StartNew();
+                bool firstFrame = true;
+                while (true)
+                {
+                    object[] request = { 0, marker, position, 2.0, true, sentence.Handle, overlay.Handle, null, null };
+                    var location = Call(tracker, "Render", request);
+                    var hits = (Rectangle[])location.GetType().GetField("Word", M).GetValue(location);
+                    if (hits != null && hits.Length > 0)
+                    {
+                        if (firstFrame || !hits.Any(rect => rect.Contains(center)))
+                            throw new Exception("Stale or incorrect word after suspension.");
+                        Console.WriteLine("Resumed on expected word in {0} ms.", resume.ElapsedMilliseconds);
+                        break;
+                    }
+                    if (resume.ElapsedMilliseconds > 1500) throw new Exception("No word after suspension.");
+                    firstFrame = false;
+                    Application.DoEvents();
+                    Thread.Sleep(12);
+                }
+                Call(tracker, "Suspend");
+            }
             ((Task)Call(writer, "Finish")).GetAwaiter().GetResult();
             Console.WriteLine("Tracker sources {0} | injected delay {1} | still in front {2}", new JavaScriptSerializer().Serialize(reasons), delayed, window == GetForegroundWindow());
             foreach (var key in new[] { "facts", "counts" })

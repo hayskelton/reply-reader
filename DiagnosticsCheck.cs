@@ -950,6 +950,8 @@ internal static class DiagnosticsCheck
         completed.ObserveMarker(default(WordCue), default(WordCue), .4, 2, 200);
         completed.ObserveMarker(cue, cue, 1.2, 2, 600);
         completed.ObserveMarker(cue, cue, 1.2, 2, 2600);
+        completed.SuspendMarkers();
+        completed.ObserveMarker(cue, cue, 46.05, 2, 25025);
         completed.Finish(ReadOutcome.Completed);
 
         string[] lines = File.ReadAllLines(Path.Combine(folder, "run.log"));

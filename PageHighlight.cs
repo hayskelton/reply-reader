@@ -392,6 +392,12 @@ internal sealed partial class PageReply
 
     internal Layout WarmLayout(Func<bool> active, int budget, Func<bool> waitingForAudio)
     {
+        return PrepareLayout(active, budget, waitingForAudio, null);
+    }
+
+    internal Layout PrepareLayout(Func<bool> active, int budget, Func<bool> waitingForAudio,
+        Func<Prediction[]> upcoming)
+    {
         if (!active() || Sections == null || (body == null && (!anchorsOnly || !Bind())) || string.IsNullOrEmpty(renderedText) ||
             renderedText.Length > TextLimit || reply.Length > TextLimit) return null;
         var timer = Stopwatch.StartNew();
@@ -412,6 +418,15 @@ internal sealed partial class PageReply
         }
         layout.Spans = words.LayoutSpans(sectionIndex, layout.Spoken != null).ToArray();
         if (layout.Spans.Length == 0) return null;
+        // After a reflow or focus return, prepare the live phrase before
+        // validating. Never publish a blank layout and wait a second full
+        // provider round trip for its first word.
+        if (upcoming != null)
+        {
+            var plan = upcoming();
+            if (plan.Length != 0)
+                return Track(layout, plan, active, 28, new Dictionary<int, long>());
+        }
         FillLayout(layout, preparing);
         return ValidateLayout(layout, active) ? layout : null;
     }

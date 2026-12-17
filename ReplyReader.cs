@@ -1832,8 +1832,12 @@ internal sealed partial class ReplyReader : ApplicationContext
         int section = CurrentPageCue(out word, out seconds);
         if (section < 0)
         {
-            if (tracker != null && (pageReply == null || Native.GetForegroundWindow() != pageReply.Window))
-                tracker.Suspend();
+            if (pageReply == null || Native.GetForegroundWindow() != pageReply.Window)
+            {
+                gapStarted = -1;
+                if (activeRun != null) activeRun.SuspendMarkers();
+                if (tracker != null) tracker.Suspend();
+            }
             if (screenshotFollow != null) screenshotFollow.Invalidate();
             if (warmLayout != null) layoutCheckedAt = followClock.ElapsedMilliseconds - 181;
             HidePageHighlight();

@@ -33,7 +33,7 @@ internal sealed class ReplyTracker : IDisposable
         internal long Witness = -1;
         internal volatile bool Changed;
         internal long LastOcr;
-        internal InkProof Proof;
+        internal volatile InkProof Proof;
         internal Rectangle ProofArea;
     }
 
@@ -56,11 +56,12 @@ internal sealed class ReplyTracker : IDisposable
     private volatile Frame frame;
     private volatile bool stopped, legacy;
     private volatile HighlightReplay replay;
-    private int epoch, viewNumber, working, capturing, recognizing;
+    private int epoch, viewNumber, working, capturing, recognizing, probing;
     private long nextGeometry, nextPixels, nextRecovery;
-    private int unbound, lastWord = int.MinValue;
+    private int unbound, unboundEpoch, lastWord = int.MinValue;
     private string lastSource;
     private bool suspended;
+    private long resumedAt = -1;
 
     internal bool Legacy { get { return legacy; } }
 
@@ -112,6 +113,9 @@ internal sealed class ReplyTracker : IDisposable
         presented = null;
         frame = null;
         Interlocked.Exchange(ref nextGeometry, 0);
+        Interlocked.Exchange(ref nextPixels, 0);
+        Interlocked.Exchange(ref nextRecovery, 0);
+        resumedAt = -1;
         lastWord = int.MinValue;
     }
 
@@ -152,12 +156,25 @@ internal sealed class ReplyTracker : IDisposable
     internal PageLocation Render(int section, WordCue cue, double seconds, double speed,
         bool playing, IntPtr sentence, IntPtr word, out string source, PageSamples samples)
     {
-        suspended = false;
         long now = clock.ElapsedMilliseconds;
+        if (suspended)
+        {
+            suspended = false;
+            resumedAt = now;
+            run.Count("tracker_resumes");
+        }
         var request = new Request { Epoch = Volatile.Read(ref epoch), Section = section, Cue = cue,
             Seconds = seconds, Speed = speed, Playing = playing, Sentence = sentence, Word = word };
         var snapshot = frame;
         var result = ResolveLocation(request, snapshot, now, out source);
+        if (playing && cue.Context != null && !cue.BetweenWords && resumedAt >= 0)
+        {
+            if (result.HasWord)
+            {
+                run.Set("last_resume_word_ms", now - resumedAt);
+                resumedAt = -1;
+            }
+        }
         if (playing && result.HasWord && !cue.BetweenWords && samples != null && samples.IsDue)
         {
             request.Samples = samples;
@@ -229,6 +246,46 @@ internal sealed class ReplyTracker : IDisposable
         return matched.IsEmpty ? word : new Rectangle(word.X, matched.Y, word.Width, matched.Height);
     }
 
+    internal static bool ProbeDue(long now, long validated, long witness)
+    {
+        return now - validated >= 100 && now - validated <= 900 &&
+            witness >= 0 && now - witness >= 50;
+    }
+
+    // A full screenshot check may wait on the accessibility provider. During
+    // that wait, compare only the masked strip already verified for this view.
+    // No new target, OCR, recording or extension of the 900 ms limit.
+    private void Probe(Request request, Frame snapshot, InkProof proof, Rectangle area)
+    {
+        try
+        {
+            using (Native.PhysicalPixelScope.Enter())
+            {
+                var view = snapshot.Surface;
+                if (!Current(request, view) || frame != snapshot || view.Proof != proof) return;
+                long started = clock.ElapsedMilliseconds;
+                using (var strip = view.Pixels.Copy(area, request.Sentence, request.Word))
+                {
+                    if (strip == null || !Current(request, view) || frame != snapshot || view.Proof != proof) return;
+                    if (!proof.Matches(strip))
+                    {
+                        view.Changed = true;
+                        run.Count("tracker_visual_changes");
+                    }
+                    else
+                    {
+                        long witness = Interlocked.Read(ref view.Witness);
+                        if (witness >= 0 && started > witness && view.Proof == proof &&
+                            Interlocked.CompareExchange(ref view.Witness, started, witness) == witness)
+                            run.Count("tracker_proof_refresh");
+                    }
+                }
+            }
+        }
+        catch (Exception error) { run.Set("tracker_probe_error", error.GetType().Name); }
+        finally { Volatile.Write(ref probing, 0); }
+    }
+
     internal void Presented(WordCue visible, Rectangle[] areas)
     {
         var request = latest;
@@ -247,8 +304,20 @@ internal sealed class ReplyTracker : IDisposable
         var snapshot = frame;
         long now = clock.ElapsedMilliseconds;
         if (snapshot == null || snapshot.Surface.Pixels == null || snapshot.Moving ||
-            snapshot.Epoch != request.Epoch || snapshot.Surface.Changed || snapshot.Surface.Number != tick.View ||
-            now < Interlocked.Read(ref nextPixels) || Interlocked.CompareExchange(ref capturing, 1, 0) != 0) return;
+            snapshot.Epoch != request.Epoch || snapshot.Surface.Changed || snapshot.Surface.Number != tick.View) return;
+        if (now < Interlocked.Read(ref nextPixels)) return;
+        if (Interlocked.CompareExchange(ref capturing, 1, 0) != 0)
+        {
+            var view = snapshot.Surface;
+            var proof = view.Proof;
+            if (proof != null && ProbeDue(now, snapshot.Validated, Interlocked.Read(ref view.Witness)) &&
+                Interlocked.CompareExchange(ref probing, 1, 0) == 0)
+            {
+                var area = view.ProofArea;
+                Task.Run(() => Probe(request, snapshot, proof, area));
+            }
+            return;
+        }
         Task.Run(() => Observe(request, snapshot));
     }
 
@@ -265,6 +334,12 @@ internal sealed class ReplyTracker : IDisposable
         if (stopped || legacy || clock.ElapsedMilliseconds < Interlocked.Read(ref nextGeometry) ||
             Interlocked.CompareExchange(ref working, 1, 0) != 0) return;
         Task.Run(() => Refresh(request));
+    }
+
+    // Leave 60 ms of the native proof lifetime for provider jitter.
+    internal static int RefreshDelay(int wait, long cost)
+    {
+        return (int)Math.Min(wait, Math.Max(0L, 120 - cost));
     }
 
     private void Refresh(Request request)
@@ -285,7 +360,10 @@ internal sealed class ReplyTracker : IDisposable
                     var cached = page.PreparedLayout;
                     page.PreparedLayout = null;
                     map = cached != null && page.ValidateLayout(cached, active) ? cached :
-                        page.WarmLayout(active, 0, null);
+                        page.PrepareLayout(active, 0, null, () => {
+                            var pending = latest;
+                            return pending != null && pending.Epoch == request.Epoch ? Plan(pending) : new Prediction[0];
+                        });
                     if (!active()) return;
                     if (map == null)
                     {
@@ -295,6 +373,7 @@ internal sealed class ReplyTracker : IDisposable
                     retries.Clear();
                     previous = Publish(request, map, null);
                     if (previous == null) return;
+                    if (request.Playing && map.Positions.Count > 0) { unbound = 0; wait = 0; return; }
                 }
                 var current = latest;
                 if (current == null || request.Epoch != current.Epoch || !active()) return;
@@ -318,7 +397,7 @@ internal sealed class ReplyTracker : IDisposable
                 if (live == null || !live.Playing || live.Epoch != request.Epoch || !active()) return;
                 if (ScrollOrRecover(live, published)) wait = 0;
                 else if (updated.Priorities(live == current ? plan : Plan(live)).Any(i => !retries.ContainsKey(i))) wait = 0;
-                else if (updated.SpanIndex >= updated.Spans.Length) wait = 64;
+                else if (plan.Length > 0 || updated.SpanIndex >= updated.Spans.Length) wait = 64;
             }
         }
         catch (Exception error)
@@ -333,7 +412,9 @@ internal sealed class ReplyTracker : IDisposable
         {
             long now = clock.ElapsedMilliseconds;
             if (now - started > 150) run.Count("tracker_slow_checks");
-            Interlocked.Exchange(ref nextGeometry, now + wait);
+            // A worker returning from a suspended view cannot delay the new one.
+            long delay = request.Epoch == Volatile.Read(ref epoch) ? RefreshDelay(wait, now - started) : 0;
+            Interlocked.Exchange(ref nextGeometry, now + delay);
             Volatile.Write(ref working, 0);
         }
     }
@@ -342,6 +423,7 @@ internal sealed class ReplyTracker : IDisposable
     {
         if (!Active(request)) return;
         frame = null;
+        if (request.Epoch != unboundEpoch) { unbound = 0; unboundEpoch = request.Epoch; }
         if (++unbound < 2) return;
         run.Count("tracker_unbound");
         legacy = true;
@@ -477,6 +559,8 @@ internal sealed class ReplyTracker : IDisposable
                     if (verify && (!pixels.Verified(crop) || !active())) return;
                     if (initialize)
                     {
+                        view.Proof = null;
+                        Interlocked.Exchange(ref view.Witness, -1);
                         view.ProofArea = PageSamples.Crop(crop, Box(moment.Tick));
                         using (var strip = Slice(image, crop, view.ProofArea))
                             view.Proof = InkProof.Measure(strip);
@@ -547,7 +631,8 @@ internal sealed class ReplyTracker : IDisposable
         catch (Exception error) { run.Set("tracker_pixel_error", error.GetType().Name); }
         finally
         {
-            Interlocked.Exchange(ref nextPixels, clock.ElapsedMilliseconds + 48);
+            Interlocked.Exchange(ref nextPixels, request.Epoch == Volatile.Read(ref epoch) ?
+                clock.ElapsedMilliseconds + 48 : 0);
             Volatile.Write(ref capturing, 0);
         }
     }
