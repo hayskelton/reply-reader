@@ -26,7 +26,6 @@ internal static class SavedTableCheck
         "| [Service credit](https://example.invalid/credit) | -$1,234.50 | 12.5% |\n| \u0060Reserve\u0060 | | $0.00 |";
     private const string Before = "Review the Dec. 2 figures.";
     private const string After = "The Jan. 3 follow-up stays on schedule.";
-    private const string ExpectedTable = "Amount Q2 Service credit -$1,234.50 12.5% Reserve $0.00";
     private const string SelectionReport =
         "I tested your selection on the [Sample Project page](https://reader.example.test/how-it-works). " +
         "RR captured “How it works,” the introduction, and all four steps, stopping before “Challenge plans.” " +
@@ -44,6 +43,9 @@ internal static class SavedTableCheck
     private static string Reply(string id)
     {
         if (id == "table-only") return Table;
+        if (id == "draft")
+            return "Voice: Friendly\nFrom: Sam (sam@example.org)\nTo: Alex, Blair\nAttachments: None\n\n" +
+                Before + "\n\n" + After;
         if (id == "selection-report")
             return SelectionReport + "\n\n<oai-mem-citation>Internal metadata must stay silent.</oai-mem-citation>";
         if (id != "surrounding") throw new ArgumentException("Unknown synthetic thread.");
@@ -194,6 +196,14 @@ internal static class SavedTableCheck
     private static void Check(Assembly reader, string id, bool hosted)
     {
         var result = Lookup(reader, id, hosted);
+        if (id == "table-only")
+        {
+            if (result.GetType().GetField("Failure", Instance).GetValue(result).ToString() != "NoReadableText" ||
+                result.GetType().GetField("Text", Instance).GetValue(result) != null)
+                throw new Exception("A table-only answer must not produce speech or fall back to an older reply.");
+            Console.WriteLine("PASS Saved table-only answer stayed silent.");
+            return;
+        }
         if (!Equals(result.GetType().GetField("Text", Instance).GetValue(result), Reply(id)))
             throw new Exception(id + ": the saved reply did not survive narration lookup.");
         var sections = (IList<string>)result.GetType().GetField("Sections", Instance).GetValue(result);
@@ -218,9 +228,7 @@ internal static class SavedTableCheck
             scripts.Add((string)content["text"]);
         }
         string actual = Regex.Replace(string.Join(" ", scripts), @"\s+", " ").Trim();
-        string expected = ExpectedTable;
-        if (id == "surrounding") expected = Before + " " + ExpectedTable + " " + After;
-        if (id == "selection-report") expected = ExpectedSelectionReport;
+        string expected = id == "selection-report" ? ExpectedSelectionReport : Before + " " + After;
         if (actual != expected) throw new Exception(id + ": expected [" + expected + "], got [" + actual + "].");
         Console.WriteLine("PASS " + (hosted ? "Codex app-server saved-title -> FindReply" : "Offline saved turn -> narration") +
             " -> speech payload (" + id + "): " + actual);
@@ -236,7 +244,7 @@ internal static class SavedTableCheck
             {
                 if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
                     Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted") return 2;
-                using (var window = new ClaudeFixtureWindow(Window("table-only")))
+                using (var window = new ClaudeFixtureWindow(Window("surrounding")))
                 {
                     SetWindowPos(window.Handle, IntPtr.Zero, 25, 25, 340, 240, 0x0040);
                     Console.WriteLine(window.Handle.ToInt64());
@@ -250,6 +258,7 @@ internal static class SavedTableCheck
             Check(assembly, "table-only", args[1] == "hosted");
             Check(assembly, "surrounding", args[1] == "hosted");
             Check(assembly, "selection-report", args[1] == "hosted");
+            Check(assembly, "draft", args[1] == "hosted");
             return 0;
         }
         catch (Exception error)

@@ -13,13 +13,11 @@ internal sealed class ChromeWordMap
         internal readonly PageWords Words;
         internal readonly PageSection All;
         internal readonly PageSection[] SentenceForWord;
-        private readonly int[] sourceIndices;
 
-        internal Segment(string text, int offset, int[] sourceIndices)
+        internal Segment(string text, int offset)
         {
             Text = text;
             Offset = offset;
-            this.sourceIndices = sourceIndices;
             Words = new PageWords(text);
             All = new PageSection { Start = 0, End = Words.Count };
             SentenceForWord = new PageSection[Words.Count];
@@ -37,7 +35,7 @@ internal sealed class ChromeWordMap
             }
         }
 
-        internal int SourceIndex(int index) { return Offset + (sourceIndices == null ? index : sourceIndices[index]); }
+        internal int SourceIndex(int index) { return Offset + index; }
     }
 
     private readonly Segment[] segments;
@@ -49,7 +47,7 @@ internal sealed class ChromeWordMap
         foreach (string line in NarrationText.Mask(original).Split(new[] { '\r', '\n', '\u2028', '\u2029' },
             StringSplitOptions.RemoveEmptyEntries))
         {
-            string section = NarrationText.WithoutPadding(line).Trim();
+            string section = line.Trim();
             if (section.Length != 0) sections.Add(section);
         }
         return sections;
@@ -60,29 +58,18 @@ internal sealed class ChromeWordMap
         segments = Array.Empty<Segment>();
         if (original == null || sections == null) return;
         original = NarrationText.Mask(original);
-        bool hasEntities = original.IndexOf(NarrationText.EntityPadding) >= 0;
         var mapped = new Segment[sections.Count];
         int offset = 0;
         for (int i = 0; i < sections.Count; i++)
         {
             string text = sections[i];
-            while (offset < original.Length && (char.IsWhiteSpace(original[offset]) ||
-                original[offset] == NarrationText.EntityPadding)) offset++;
-            if (string.IsNullOrEmpty(text) || text.Length > original.Length - offset) return;
-            int start = offset;
-            int[] indices = hasEntities ? new int[text.Length + 1] : null;
-            for (int n = 0; n < text.Length; n++)
-            {
-                if (offset >= original.Length || original[offset] != text[n]) return;
-                if (indices != null) indices[n] = offset - start;
-                offset++;
-                while (offset < original.Length && original[offset] == NarrationText.EntityPadding) offset++;
-            }
-            if (indices != null) indices[text.Length] = offset - start;
-            mapped[i] = new Segment(text, start, indices);
+            while (offset < original.Length && char.IsWhiteSpace(original[offset])) offset++;
+            if (string.IsNullOrEmpty(text) || text.Length > original.Length - offset ||
+                string.CompareOrdinal(original, offset, text, 0, text.Length) != 0) return;
+            mapped[i] = new Segment(text, offset);
+            offset += text.Length;
         }
-        while (offset < original.Length && (char.IsWhiteSpace(original[offset]) ||
-            original[offset] == NarrationText.EntityPadding)) offset++;
+        while (offset < original.Length && char.IsWhiteSpace(original[offset])) offset++;
         if (offset == original.Length) segments = mapped;
     }
 

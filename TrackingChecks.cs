@@ -306,6 +306,59 @@ internal static class TrackingChecks
         }
     }
 
+    internal static bool SentenceWash()
+    {
+        var section = new[] { "Look across the river" };
+        var words = new PageWords(section[0]);
+        var spans = words.IndexSections(section);
+        var layout = new PageReply.Layout { Words = words, Sections = spans, Spans = spans };
+        var pieces = new[] {
+            new Rectangle(2, 3, 30, 20), new Rectangle(40, 4, 44, 18),
+            new Rectangle(132, 3, 20, 20), new Rectangle(2, 25, 34, 20)
+        };
+        for (int i = 0; i < pieces.Length; i++)
+            layout.Positions[i] = new PageLocation { Word = new[] { pieces[i] } };
+        var visible = section[0].Split(' ').Select((text, i) =>
+            new OcrPageWord(text, pieces[i], i == 3 ? 1 : 0)).ToArray();
+        var ocr = new ScreenshotWordMap(section, visible, new Rectangle(0, 0, 200, 60));
+        var cue = new WordCue(1, new[] { "look", "across", "the" });
+        bool unresolved;
+        var native = layout.Near(0, cue, out unresolved);
+        foreach (var hit in new[] { native, ocr.Locate(0, cue.Context) })
+        {
+            if (!hit.HasSentence || !hit.HasWord || hit.Word[0] != pieces[1]) return false;
+            var rows = PageHighlight.SentenceRows(hit.Sentence);
+            if (!rows.SequenceEqual(new[] { new Rectangle(2, 3, 82, 20), pieces[2], pieces[3] }) ||
+                !hit.Sentence.SequenceEqual(pieces) || hit.Word[0] != pieces[1]) return false;
+        }
+        return !unresolved;
+    }
+
+    internal static bool Recovery()
+    {
+        if (PageReply.RetryDue(39, true, false) || !PageReply.RetryDue(40, true, false) ||
+            !PageReply.RetryDue(100, false, true) || PageReply.RetryDue(349, false, false)) return false;
+        var audio = new SpeechBuffer(1) { LocalTiming = new FollowAlong.LocalTimeline() };
+        audio.BeginSection(0);
+        var phrase = DecodeTimings("Read it again.", 0,1,96,2100, 1,2,2400,3900, 2,3,4200,8400);
+        var fallback = new FollowAlong.LocalClip { TokenCount = 3, Pcm = new byte[24000] };
+        fallback.Marks.Add(new FollowAlong.TimedWord { Text = "[unk]", Start = .03, End = .15 });
+        audio.LocalTiming.Publish(audio, phrase);
+        audio.LocalTiming.Publish(audio, fallback);
+        audio.LocalTiming.Publish(audio, phrase);
+        audio.Finish();
+        using (var follow = new FollowAlong(audio))
+        {
+            var cue = follow.GetPageWordCue(1.11, 2, 0);
+            var text = new[] { "Read it again. Wait for instructions. Read it again." };
+            var words = new PageWords(text[0]);
+            var span = words.IndexSections(text)[0];
+            return follow.GetPageWordCue(.55, 2, 0).Ordinal == 0 && cue.Ordinal == 8 &&
+                words.FindTimedWord(cue.Context, span, cue.Ordinal) == 7 &&
+                words.FindTimedWord(new[] { "read", "wrong", "again" }, span, cue.Ordinal) < 0;
+        }
+    }
+
     internal static bool Predict()
     {
         string[] sections = { "Distant herons glide above quiet rivers each morning.", "The afternoon arrives." };

@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
+using Pixel = System.Drawing.Point;
+using Box = System.Drawing.Rectangle;
 
 internal static class PageHighlightCheck
 {
@@ -19,6 +21,8 @@ internal static class PageHighlightCheck
     internal static int Verify(string reportPath)
     {
         var results = new List<string>();
+        Check(results, "Paragraph play stays beside the hovered text and reachable across the gap.", ParagraphGeometry);
+        Check(results, "Paragraph play starts at the verified occurrence, preserving filtered narration and thread identity.", ParagraphRead);
         Check(results, "A busy renderer uses the latest playhead and drops pending frames after stop.", () => {
             var ui = new DelayedUi();
             int clock = 0, painted = -1;
@@ -73,7 +77,7 @@ internal static class PageHighlightCheck
             !PageReply.CanPrepare(1700, 1200, () => false) && !PageReply.CanPrepare(3000, 1200, () => true) &&
             !PageReply.CanPrepare(1200, 1200, null));
         Check(results, "Emoji stay silent while numbers and original word offsets survive.", SilentEmoji);
-        Check(results, "Native narration reads table headers and values in order, preserving figures and ignoring formatting.", CleanNarration);
+        Check(results, "Native narration skips tables and keeps prose and highlight offsets.", CleanNarration);
         Check(results, "Draft headers stay silent and body highlights retain their original positions.", DraftHeaders);
         Check(results, "Narration keeps integrated link labels and action items, and skips only supporting citations.", LinkNarration);
         Check(results, "Only a unique short gap between two exact word pairs gets estimated timing.", () => {
@@ -172,6 +176,8 @@ internal static class PageHighlightCheck
         Check(results, "Replay timing accounts for delays and excludes pauses and seeks.", TrackingChecks.ReplayScoreCheck);
         Check(results, "Offline OCR on encrypted frames detects correct, adjacent and missing markers independently of the reported box.", TrackingChecks.ReplayPixels);
         Check(results, "Predictive scheduling prioritizes live and future positions without guessing or reverse scroll.", TrackingChecks.Predict);
+        Check(results, "Sentence tint joins spaces in predictive and OCR boxes without crossing rows, columns or changing the current word.", TrackingChecks.SentenceWash);
+        Check(results, "At 2x the next timed phrase recovers its exact occurrence after recognition fallback and a geometry miss.", TrackingChecks.Recovery);
         Check(results, "OCR maps visible words across viewports without guessing.", ScreenshotWordMapCheck.Verify);
         Check(results, "Screenshot tracking preserves word-only native hits and short speech gaps.", ScreenshotWordMapCheck.Playback);
         Check(results, "Page markers use physical pixels and restore the calling thread's DPI context.", PhysicalPageMarker);
@@ -328,6 +334,14 @@ internal static class PageHighlightCheck
             ConversationViewport.OffscreenDelta(800, -1, 1, 1) > 0 &&
             ConversationViewport.OffscreenDelta(800, -1, 1, -1) == 0 &&
             ConversationViewport.OffscreenDelta(800, 0, 1, 1) == 0);
+        Check(results, "Opening alignment reveals just the chosen reply and leaves a visible opening near the top alone.", () => {
+            var view = new Rect(10, 100, 600, 400);
+            return ConversationViewport.OpeningDelta(new Rect(20, 116, 70, 20), view) == 0 &&
+                ConversationViewport.OpeningDelta(new Rect(20, -700, 70, 20), view) == -824 &&
+                ConversationViewport.OpeningDelta(new Rect(20, 440, 70, 20), view) == 316 &&
+                ConversationViewport.OpeningDelta(Rect.Empty, view) == 0 &&
+                ConversationViewport.OpeningDelta(new Rect(20, 98, 70, 20), view) < 0;
+        });
         Check(results, "A sentence clipped at the top can be scrolled back below the edge.", () =>
             ConversationViewport.ScrollDelta(new Rect(5, 8, 60, 10), new Rect(0, 15, 100, 100)) < 0);
         Check(results, "A saved reply the page renders a little differently is still read.", () => {
@@ -403,6 +417,56 @@ internal static class PageHighlightCheck
         results.Add((test() ? "PASS: " : "FAIL: ") + name);
     }
 
+    private static bool ParagraphGeometry()
+    {
+        var rows = new[] { new Box(-600, 120, 340, 20), new Box(-600, 142, 140, 20) };
+        var view = new Box(-800, 100, 700, 300);
+        var point = new Pixel(-500, 150);
+        var hit = ParagraphHit.FromRows(1, point, rows, view);
+        if (hit == null || hit.Section != 1 || !view.Contains(hit.ButtonBounds) ||
+            hit.ButtonBounds.IntersectsWith(hit.Bounds) || !hit.Contains(point) ||
+            hit.Contains(new Pixel(-500, 190)) ||
+            ParagraphHit.FromRows(1, new Pixel(-300, 150), rows, view) != null ||
+            ParagraphHit.FromRows(1, point, rows, new Box(-600, 100, 340, 300)) != null) return false;
+        var button = hit.ButtonBounds;
+        for (int x = button.Left + button.Width / 2; x < point.X; x++)
+            if (!hit.Contains(new Pixel(x, button.Top + button.Height / 2))) return false;
+        var right = ParagraphHit.FromRows(1, point, rows, new Box(-600, 100, 500, 300));
+        return right != null && right.ButtonBounds.Left >= right.Bounds.Right;
+    }
+
+    private static bool ParagraphRead()
+    {
+        const string text = "Same opening.\n\nMiddle.\n\nSame opening.\n\n| Hidden |\n|---|\n| Value |\n\nEnd here.";
+        var window = new IntPtr(12);
+        var chat = new ChatTarget(window, "Guide", new[] { 1 });
+        var sections = ReadingSections.Split(text, true);
+        Func<string, PageReply> page = id => new PageReply(window, "Guide", text, null, null, text) { CodexThreadId = id };
+        var original = new ReplyLookupResult(text, page: page("thread"), target: chat, sections: sections);
+        var point = new Pixel(200, 120);
+        Func<int, ParagraphHit> hit = i => ParagraphHit.FromRows(i, point,
+            new[] { new Box(150, 110, 170, 22) }, new Box(0, 0, 500, 500));
+        var request = new ParagraphRequest(original, hit(2));
+        var fresh = new ReplyLookupResult(text, page: page("thread"), target: chat, sections: sections) { Source = "saved-exact" };
+        fresh.Page.PreparedLayout = new PageReply.Layout();
+        var shifted = ParagraphHit.FromRows(2, point, new[] { new Box(150, 106, 170, 22) }, new Box(0, 0, 500, 500));
+        if (request.Apply(fresh, null) != null || request.Apply(fresh, hit(0)) != null ||
+            request.Apply(fresh, shifted) != null ||
+            request.Apply(new ReplyLookupResult(text, page: page("thread"), target: chat), hit(2)) != null ||
+            request.Apply(new ReplyLookupResult(text, page: page("thread"), target: chat, sections: new[] { "Changed." }), hit(2)) != null ||
+            request.Apply(new ReplyLookupResult(text, page: page("thread"),
+                target: new ChatTarget(window, "Guide", new[] { 1 }, true), sections: sections), hit(2)) != null ||
+            request.Apply(new ReplyLookupResult(text, true, page("thread"), target: chat, sections: sections), hit(2)) != null ||
+            request.Apply(new ReplyLookupResult(text, page: page("other"), target: chat, sections: sections), hit(2)) != null ||
+            request.Apply(new ReplyLookupResult(text + " New.", page: page("thread"), target: chat, sections: sections), hit(2)) != null ||
+            request.Apply(new ReplyLookupResult(text, page: page("thread"),
+                target: new ChatTarget(window, "Guide", new[] { 2 }), sections: sections), hit(2)) != null) return false;
+        var read = request.Apply(fresh, hit(2));
+        return read != null && read.Page == fresh.Page && read.Target == chat && read.Source == "saved-exact" &&
+            !read.Selected && read.Page.PreparedLayout == null && read.Sections.SequenceEqual(new[] { "Same opening.", "End here." }) &&
+            read.Page.IndexNarration(new PageWords(ReadingSections.MaskRenderedMarkers(text)))[0].Start == 3;
+    }
+
     private static bool DraftHeaders()
     {
         const string body = "Please confirm the balance.";
@@ -411,6 +475,11 @@ internal static class PageHighlightCheck
             "To: Alex Reed\r\nCc: Blair Lane\r\nBcc: Casey Park\r\nSubject: Please confirm\r\n",
             "To Alex Reed\u2028Cc Blair Lane\u2028Subject Re: Please confirm\u2028",
             "**To:** Alex Reed\n\n**Subject:** Please confirm\n\n",
+            "To: Alex Reed\nFrom: Sam (sam@example.org)\n\n",
+            "**Voice:** Friendly\n**From:** Sam (sam@example.org)\n**To:** Alex Reed\n**Attachments:** None\n\n",
+            "**From** Sam\n**To** Alex Reed\n\n",
+            "From: Alex Reed <alex@example.org>\n\n",
+            "From: Sam\nTo: Alex Reed\nSubject: Test\nAttachments: None\n\n",
             "To\tAlex Reed\nSubject\tPlease confirm\n" })
         {
             string draft = header + body;
@@ -421,7 +490,13 @@ internal static class PageHighlightCheck
                 !string.Join(" ", ReadingSections.Split(draft, false)).Contains("Alex")) return false;
         }
         const string prose = "To confirm, read this.\n\nSubject to approval, we can proceed.";
-        return ReadingSections.Split(prose, true).Count == 2;
+        const string route = "From the office\nTo the park";
+        const string notes = "Voice: clear\nAttachments: optional";
+        return ReadingSections.Split(prose, true).Count == 2 &&
+            ReadingSections.Split(route, true).Single() == route &&
+            ReadingSections.Split(notes, true).Single() == notes &&
+            ReadingSections.Split("Introduction.\n\nFrom: Sam\nTo: Alex\n\n" + body, true)
+                .SequenceEqual(new[] { "Introduction.", body });
     }
 
     private static bool LinkNarration()
@@ -466,25 +541,16 @@ internal static class PageHighlightCheck
             new[] { "## Action items\n- [ ] [The budget packet](D:/budget.md)", "Action items\nThe budget packet" },
             new[] { "I tested the\n" + trade + ".", "I tested the\nSample Project page." },
             new[] { trade + "\npassed both checks.", "Sample Project page\npassed both checks." },
-            new[] { "| Evidence |\n|---|\n| " + report + " |", "Evidence\nWindows and Chrome test results" }
+            new[] { "| Evidence |\n|---|\n| " + report + " |", "" }
         };
         foreach (var example in examples)
             if (string.Join("\n", ReadingSections.Split(example[0], true)) != example[1]) return false;
         const string table = "| Status | Explanation | Evidence |\r\n|---|---|---|\r\n" +
             "| Ready | Finished after reviewing [the summary](D:/summary.md) today. [May quote](D:/quote.md) · " +
             "[December production plan](D:/plan.md) | [Source packet](D:/evidence.md) |";
-        if (!ReadingSections.Split(table, true).SequenceEqual(new[] {
-            "Status Explanation Evidence", "Ready Finished after reviewing the summary today. Source packet"
-        })) return false;
-        string inlineAtStop = ReadingSections.Split(table.Replace(") today.", ")."), true).Last();
-        if (!inlineAtStop.Contains("the summary") || inlineAtStop.Contains("May quote") ||
-            inlineAtStop.Contains("December production plan")) return false;
-        string indexedTable = ReadingSections.MaskRenderedMarkers(table);
-        if (indexedTable.Length != table.Length || indexedTable.Contains("May quote") ||
-            indexedTable.Contains("December production plan") ||
-            indexedTable.IndexOf("Source packet", StringComparison.Ordinal) != table.IndexOf("Source packet", StringComparison.Ordinal) ||
-            !ReadingSections.Split(table, false).Last().Contains("May quote") ||
-            !ReadingSections.MaskRenderedMarkers(table, true).Contains("May quote")) return false;
+        foreach (bool selected in new[] { false, true })
+            if (ReadingSections.Split(table, !selected).Any() ||
+                !string.IsNullOrWhiteSpace(ReadingSections.MaskRenderedMarkers(table, selected))) return false;
         if (string.Join(" ", ReadingSections.Split(report, false)) != "Windows and Chrome test results") return false;
         const string buttons = "Done. View report\r\nNext paragraph.";
         var button = new[] { Tuple.Create(6, 11) };
@@ -530,48 +596,36 @@ internal static class PageHighlightCheck
         const string markup = "| | **Jan** | Feb |\r\n|:---|---:|---:|\r\n" +
             "| [Invoice 42](https://example.test/secret) | -$1,234.50 | (12.5%) |\r\n" +
             "| Margin \\| recurring | −$25 | 2/12/26 |\r\n| Pending |";
-        const string markupRows = "Jan Feb\nInvoice 42 -$1,234.50 (12.5%)\nMargin | recurring −$25 2/12/26\nPending";
-        var samples = new[] {
-            new[] { markup, markupRows },
-            new[] { "Account\tAmount\nOffice\t$46\nWork\t$21", "Account Amount\nOffice $46\nWork $21" },
-            new[] { "Month    Amount\nMarch    $46\nApril    $21", "Month Amount\nMarch $46\nApril $21" },
-            new[] { "Month | Amount\nMarch | $46\nApril | $21", "Month Amount\nMarch $46\nApril $21" },
-            new[] { "+----+----+\n|Period|Rate|\n+----+----+\n|1.|-4.5%|\n+----+----+", "Period Rate\n1. -4.5%" },
-            new[] { "┌───┬───┐\n│ Net │ Amount │\n├───┼───┤\n│ Tax │ −$25 │\n└───┴───┘", "Net Amount\nTax −$25" },
-            new[] { "| Item | Amount |\n|---|---|\n| Unit<!-- ignore --> cost | 3.25 |", "Item Amount\nUnit cost 3.25" },
-            new[] { "| Name | Count |\n|---|---|\n| Rose | 4 | Invisible detail |", "Name Count\nRose 4" },
-            new[] { "Item | State | Count\n---|---|---\nStatus | [Waiting](https://example.invalid/waiting)",
-                "Item State Count\nStatus Waiting" },
-            new[] { "| Detail | Notes |\n|---|---|\n| First<br>Second &amp; third | R&eacute;sum&#233; |\n| Caf&eacute;<br/>ready | &#8722;$25 |",
-                "Detail Notes\nFirst Second & third Résumé\nCafé ready −$25" }
-        };
-        foreach (string[] sample in samples)
+        foreach (string table in new[] {
+            markup,
+            "Account\tAmount\nOffice\t$46\nWork\t$21",
+            "Month    Amount\nMarch    $46\nApril    $21",
+            "Month | Amount\nMarch | $46\nApril | $21",
+            "+----+----+\n|Period|Rate|\n+----+----+\n|1.|-4.5%|\n+----+----+",
+            "\u250c\u2500\u252c\u2500\u2510\n\u2502 Net \u2502 Amount \u2502\n\u2502 Tax \u2502 -$25 \u2502\n\u2514\u2500\u2534\u2500\u2518",
+            "| Name | Count |\n|---|---|\n| Rose | 4 | Invisible detail |",
+            "Item | State | Count\n---|---|---\nStatus | [Waiting](https://example.invalid/waiting)",
+            "| Detail | Notes |\n|---|---|\n| First<br>Second &amp; third | R&eacute;sum&#233; |",
+            "Name | Notes\n--- | ---\nRose | Ready.\n | \nPhil | Pending.",
+            "> | Name | Count |\n> | --- | --- |\n> | Rose | 4 |"
+        })
         {
-            string table = sample[0];
             string raw = before + "\n\n" + table + "\n\n" + after;
-            var expected = sample[1].Split('\n');
             foreach (bool marked in new[] { false, true })
-                if (!ReadingSections.Split(raw, marked).SequenceEqual(new[] { spoken }.Concat(expected).Concat(new[] { after })) ||
-                    !ReadingSections.Split(table, marked).SequenceEqual(expected)) return false;
-            if (!System.Text.RegularExpressions.Regex.Replace(string.Join(" ", OpenAiSpeech.Passages(table)), @"\s+", " ")
-                .Equals(string.Join(" ", expected), StringComparison.Ordinal)) return false;
-            string indexed = ReadingSections.MaskRenderedMarkers(raw);
-            if (indexed.Length != raw.Length || indexed.IndexOf(after, StringComparison.Ordinal) !=
-                raw.IndexOf(after, StringComparison.Ordinal)) return false;
+            {
+                if (!ReadingSections.Split(raw, marked).SequenceEqual(new[] { spoken, after }) ||
+                    ReadingSections.Split(table, marked).Any()) return false;
+                string indexed = ReadingSections.MaskRenderedMarkers(raw, !marked);
+                if (indexed.Length != raw.Length || indexed.IndexOf(after, StringComparison.Ordinal) !=
+                    raw.IndexOf(after, StringComparison.Ordinal) ||
+                    !string.IsNullOrWhiteSpace(indexed.Substring(before.Length + 2, table.Length))) return false;
+            }
+            if (OpenAiSpeech.Passages(table).Any()) return false;
         }
         const string prose = "Eligible | subject to review\nPending | please call us";
         if (!ReadingSections.Split(prose, true).SequenceEqual(new[] { prose })) return false;
         const string following = "Name | Count\n---|---\nRose | 4 | Hidden\n## Following\nA plain sentence.";
-        if (!ReadingSections.Split(following, true).SequenceEqual(new[] { "Name Count", "Rose 4", "Following", "A plain sentence." })) return false;
-        foreach (string word in new[] { "R&eacute;sum&#233;", "Résumé" })
-        {
-            string source = "| Head | Count |\n|---|---|\n| " + word + " | 3 | Hidden |";
-            var words = new PageWords(ReadingSections.MaskRenderedMarkers(source));
-            var spans = words.IndexSections(ReadingSections.Split(source, true));
-            if (spans.Length != 2 || !spans[1].HasWords || words.Count != 4) return false;
-            var found = words.At(spans[1].Start);
-            if (found.Index != source.IndexOf(word, StringComparison.Ordinal) || found.Length != word.Length) return false;
-        }
+        if (!ReadingSections.Split(following, true).SequenceEqual(new[] { "Following", "A plain sentence." })) return false;
         const string empty = "…\n. . .\n---\n|:--|--:|\n┌───┬───┐";
         if (OpenAiSpeech.Passages(empty).Any() ||
             ReadingSections.OpeningForBuffer("…") != null || ReadingSections.OpeningForBuffer(". Ready.") != ". Ready." ||

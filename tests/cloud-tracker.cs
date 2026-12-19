@@ -29,6 +29,7 @@ internal static class HostedTracker
         return type.GetMethod(name, M).Invoke(target is Type ? null : target, args);
     }
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("dwmapi.dll")] private static extern int DwmFlush();
 
     private sealed class Fixture
@@ -37,6 +38,80 @@ internal static class HostedTracker
         public string displayed { get; set; }
         public int[][] boxes { get; set; }
         public int[][] timings { get; set; }
+        public bool paragraph { get; set; }
+    }
+
+    // Use the blank top margin of the synthetic document. Check composited
+    // pixels so a window-region seam cannot slip through geometry tests.
+    private static void CheckSentencePixels(Point origin)
+    {
+        var fragments = new[] {
+            new Rectangle(0, 0, 32, 20), new Rectangle(40, 0, 30, 20),
+            new Rectangle(160, 0, 32, 20), new Rectangle(0, 32, 32, 20)
+        };
+        for (int i = 0; i < fragments.Length; i++) fragments[i].Offset(origin);
+        using (var sentence = (Form)New("PageHighlight", false))
+        {
+            Call(sentence, "Present", fragments);
+            Application.DoEvents();
+            DwmFlush();
+            var crop = new Rectangle(origin, new Size(192, 52));
+            using (var image = (Bitmap)Call(T("PageSamples"), "CopyScreen", crop))
+            {
+                var tint = image.GetPixel(12, 10);
+                if (tint.B - tint.G < 12 || image.GetPixel(110, 10).G < 248 || image.GetPixel(12, 26).G < 248)
+                    throw new Exception("Missing sentence wash or spill between columns or lines.");
+                for (int x = 32; x < 40; x++)
+                    if (Math.Abs(image.GetPixel(x, 10).G - tint.G) > 3)
+                        throw new Exception("Visible white seam in sentence highlight.");
+            }
+            Console.WriteLine("PASS continuous sentence tint across spaces with clear line and column gaps.");
+        }
+    }
+
+    // Main gates all pointer input to the disposable hosted Windows desktop.
+    private static int CheckParagraph(IntPtr window, AutomationElement doc, TextPattern provider, Fixture data)
+    {
+        var range = provider.DocumentRange;
+        var sections = (IList<string>)Call(T("ReadingSections"), "Split", data.text, true);
+        if (sections.Count != 3 || !sections[1].StartsWith("Start here")) throw new Exception("Bad hover fixture.");
+        var page = New("PageReply", window, doc.Current.Name, data.text, doc, range, range.GetText(-1),
+            false, null, false, null, false);
+        var view = doc.Current.BoundingRectangle;
+        var box = data.boxes[5]; // Independent DOM coordinates of "Start" in paragraph two.
+        var start = new Point((int)view.X + box[0] + box[2] / 2, (int)view.Y + box[1] + box[3] / 2);
+        Cursor.Position = start;
+        var hit = Call(page, "ParagraphAt", start, sections);
+        if (hit == null || (int)hit.GetType().GetField("Section", M).GetValue(hit) != 1)
+            throw new Exception("Hover did not resolve the middle paragraph.");
+        var bounds = (Rectangle)hit.GetType().GetField("ButtonBounds", M).GetValue(hit);
+        var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+        if (bounds.Contains(start) || (bool)Call(hit, "Contains", new Point((int)view.Left + 2, (int)view.Top + 2)))
+            throw new Exception("Paragraph button covers text or captures unrelated space.");
+        using (var button = (Form)New("ParagraphPlayButton"))
+        {
+            int clicks = 0;
+            button.MouseClick += (sender, e) => { if (e.Button == MouseButtons.Left) clicks++; };
+            Call(button, "ShowAt", bounds);
+            for (int i = 1; i <= 12; i++)
+            {
+                Cursor.Position = new Point(start.X + (center.X - start.X) * i / 12, start.Y + (center.Y - start.Y) * i / 12);
+                Application.DoEvents();
+                if (!(bool)Call(hit, "Contains", Cursor.Position)) throw new Exception("Hover lost on way to Play.");
+            }
+            if (!button.Bounds.Contains(Cursor.Position) || GetForegroundWindow() != window ||
+                (IntPtr)Call(T("Native"), "WindowAt", Cursor.Position) != button.Handle)
+                throw new Exception("Paragraph button moved or took focus.");
+            mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+            var timer = Stopwatch.StartNew();
+            while (clicks == 0 && timer.ElapsedMilliseconds < 1500) { Application.DoEvents(); Thread.Sleep(10); }
+            if (clicks != 1 || GetForegroundWindow() != window)
+                throw new Exception("Expected one paragraph click without focus change.");
+        }
+        Console.WriteLine("PASS hosted paragraph hover, pointer crossing, physical click and retained focus.");
+        CheckSentencePixels(new Point((int)view.X + 100, (int)view.Y + 10));
+        return 0;
     }
 
     [STAThread]
@@ -152,6 +227,7 @@ internal static class HostedTracker
         }
         if (doc == null) throw new Exception("Synthetic Chromium document was not foreground.");
         var provider = (TextPattern)doc.GetCurrentPattern(TextPattern.Pattern);
+        if (data.paragraph) return CheckParagraph(window, doc, provider, data);
         var node = doc.FindFirst(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
             new PropertyCondition(AutomationElement.NameProperty, data.displayed)));
@@ -180,6 +256,13 @@ internal static class HostedTracker
         Console.WriteLine("Extra display label: {0}", changed);
         var page = New("PageReply", window, doc.Current.Name, data.text, doc, range, rendered, false, stillMounted, false, null, changed);
         Set(page, "ForwardOnly", true);
+        if (scrolling)
+        {
+            var denied = Call(page, "RevealOpening", new Func<bool>(() => false));
+            if ((string)denied != "inactive") throw new Exception("Inactive read requested a scroll.");
+            var opened = Call(page, "RevealOpening", new Func<bool>(() => window == GetForegroundWindow()));
+            Console.WriteLine("Opening alignment: " + opened);
+        }
         T("PageReply").GetProperty("Sections", M).SetValue(page, script, null);
         var audio = New("SpeechBuffer", 1);
         var timeline = New("FollowAlong+LocalTimeline");

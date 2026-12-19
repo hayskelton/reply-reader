@@ -2,13 +2,13 @@
 
 Reply Reader reads completed replies aloud in Codex and the **Code** tab of Claude Desktop on Windows. Follow the highlighted word on the page or in the floating player. You can also read selected text in other Windows apps. The optional Chrome extension supports selections, articles, Gmail, Google Docs, Jira and Confluence.
 
-Automatic reads in Codex and Claude skip grouped email draft headers such as To, Cc and Subject. They also skip detached navigation links and citations while keeping links that complete a sentence. Select text to read a skipped link or header.
+Reply Reader skips data tables and continues with the surrounding text. In Codex and Claude, automatic reads also skip grouped email draft details such as From, To, Subject and Attachments. They skip detached navigation links and citations while keeping links that complete a sentence. Select text to read a skipped link or header.
 
-[Download Windows preview 9](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.9) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
+[Download Windows preview 10](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.10) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
 
 ## First read on Windows
 
-1. Download `ReplyReader-0.1.0-preview.9-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
+1. Download `ReplyReader-0.1.0-preview.10-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
 2. Choose a voice. For **Hazel**, follow [Local voices](#local-voices). No API key is needed. For the default **Marin** voice, copy `.env.example` to `.env.local` beside `Codex Reply Reader.exe` and add your [OpenAI API project key](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key) after `OPENAI_API_KEY=`. API billing applies. You can also [configure a compatible speech service](#hosted-speech-api-or-local-neural-model). Keep `.env.local` private.
 3. Open `Codex Reply Reader.exe`. Open **…** on the tile and choose **Voice**. During playback or a pause, **Next voice** saves your choice for the following read. Jumping to another section keeps the current voice.
 4. Bring a completed reply into view in Codex or Claude Code, then press **Read** or **Ctrl+Shift+F9**. Try sample text first. Press the shortcut again to pause or resume. **Ctrl+Shift+F10** stops playback.
@@ -17,10 +17,10 @@ Automatic reads in Codex and Claude skip grouped email draft headers such as To,
 
 ## Reading controls
 
-- **Codex.** Click in the main conversation or an open side chat. Check the source on the tile before pressing **Read**. If you pause a read and focus a different side chat, the player offers to switch. Select text first to hear just that passage.
+- **Codex.** Click in the main conversation or an open side chat. Check the source on the tile before pressing **Read**. If you pause a read and focus a different side chat, the player offers to switch. To start partway through the latest completed reply, hover over a paragraph and click **Play**. This button appears when the reader can match that paragraph to the reply. You can also select a passage to hear just that text.
 - **Claude Projects.** Focus the project chat or its side thread. If the active pane is unclear, choose **Project chat** or **Side thread** on the player. **Earlier reply** means Claude is working on a newer turn.
 - **Other Windows apps.** Select one visible passage of up to 32,000 characters, then press **Ctrl+Shift+F8**. This requires an app that exposes the selected text through Windows accessibility. The reader skips protected fields and leaves the clipboard alone.
-- **Navigation.** Hover over the player to jump to the previous or next section. The same controls appear in the Chrome player. A paused read stays paused. Use the player menu to bookmark a position within a read.
+- **Navigation.** Press **Ctrl+Shift+F6** for the previous sentence or **Ctrl+Shift+F7** for the next. Sentence positions are estimates within the buffered audio. Hover over the player to jump to the previous or next section. The same controls appear in the Chrome player. A paused read stays paused. Use the player menu to bookmark a position within a read.
 - **Following a reply.** Under **Follow along**, choose **On page** or **In tile**. Codex follows the reply downward during normal playback. **Previous section** can move back up. [Speed and highlighting](#speed-and-highlighting) explains the extra tools for 2× playback and word timing.
 
 ## What is sent and stored
@@ -55,6 +55,18 @@ py -3.12 -m venv (Join-Path $voices 'runtime')
 
 3. For **Hazel word timing**, run `.\Install-HazelTiming.ps1` from the reader folder. It sets up a separate Python environment and tests the model before enabling its word timings. Use `.\Install-HazelTiming.ps1 -Disable` to switch back to the standard recognizer. [Vosk](#speed-and-highlighting) supplies timings for other profiles and serves as a fallback for Hazel.
 4. Restart the reader. Under **Voice**, select **Hazel** or another installed profile. A disabled entry means its local runtime or model files are missing.
+
+### Optional Codex voices
+
+You can assign different local voices to Codex conversations. Download [LibriTTS-R medium](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-libritts_r-medium.tar.bz2) and extract it beside the other local voice folders. Keep the model card and [dataset attribution](https://www.openslr.org/141/) with the files. The optional Hazel timing runtime also supports this model.
+
+Save a private file named `agent-voices.json` in `%LOCALAPPDATA%\CodexReplyReader` and restart the app. For example, this entry matches a conversation titled **Editor** or **Editor** followed by a colon and a topic.
+
+```json
+[{"Role":"editor","Title":"Editor","Voice":"amber"}]
+```
+
+Use **Voice by agent** to change the speaker or select **Use main voice**. Changes take effect on the next read. The reader skips a matching standalone name on the first line of a reply. An optional `Primary` thread UUID or local role binding in `%LOCALAPPDATA%\CodexAgentContext\bindings` takes precedence over a title match. Keep these files private.
 
 ### OpenAI Realtime
 
@@ -132,7 +144,9 @@ Turning these options off stops new capture. The reader cleans up transcripts an
 
 ### Chrome
 
-The preview 9 ZIP includes extension 1.7.8, which skips recognizable greetings, signatures and footnotes when reading Gmail messages. Select text to hear a specific passage.
+The preview 10 ZIP includes extension 1.7.10. In Gmail, open an email and press **Read**. If several messages are expanded, click inside the one you want first. Playback stops at the end of that message. Select text within one message to hear an excerpt, or use **Play** beside a paragraph to start there.
+
+The reader skips recognizable headers, greetings, signatures, quoted history and footers. If a request follows the greeting on the same line, you still hear the request.
 
 The extension asks for site access across HTTP and HTTPS pages so it can find articles and selected text. Jira and Confluence page detection in this preview uses standard Atlassian Cloud addresses ending in `.atlassian.net`.
 

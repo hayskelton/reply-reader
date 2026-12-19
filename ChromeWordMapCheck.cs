@@ -31,30 +31,13 @@ internal static class ChromeWordMapCheck
             "|[Cash](https://example.test/hidden)|−$25|\r\n|Sales|-$1,234.50|12.5%|\r\n…\r\nWe received −$25 today.";
         var clean = ChromeWordMap.Sections(raw);
         var filtered = new ChromeWordMap(raw, clean);
-        if (clean.Count != 5 || !filtered.Locate(4, new WordCue(8, new[] { "received", "25", "today" }),
+        if (clean.Count != 2 || !filtered.Locate(1, new WordCue(8, new[] { "received", "25", "today" }),
             out start, out end, out first, out last) || start != raw.LastIndexOf("−$25", StringComparison.Ordinal) ||
             !filtered.Locate(0, new WordCue(2, new[] { "hello", "again", null }),
             out start, out end, out first, out last) || start != raw.IndexOf("again", StringComparison.Ordinal)) return false;
-        if (!filtered.Locate(2, new WordCue(1, new[] { "cash", "[unk]", null }),
-            out start, out end, out first, out last) || raw.Substring(start, end - start) != "−$25" ||
-            first != start || last != end || start != raw.IndexOf("−$25", StringComparison.Ordinal)) return false;
-        if (!filtered.Locate(3, new WordCue(3, new[] { "1", "234", "50" }),
-            out start, out end, out first, out last) || raw.Substring(start, end - start) != "-$1,234.50" ||
-            first != start || last != end) return false;
         string fromCell = NarrationText.Mask(raw).Substring(raw.IndexOf("12.5%", StringComparison.Ordinal));
-        var resumed = new ChromeWordMap(fromCell, ChromeWordMap.Sections(fromCell));
-        if (!resumed.Locate(0, new WordCue(0, new[] { null, "[unk]", null }),
-            out start, out end, out first, out last) || start != 0 || fromCell.Substring(start, end - start) != "12.5%") return false;
-        foreach (string name in new[] { "R&eacute;sum&#233;", "Résumé" })
-        {
-            string source = "| Item | Cost |\r\n|---|---|\r\n| First<br>" + name + " &amp; third | &#8722;$25 | Hidden |";
-            var part = ChromeWordMap.Sections(source);
-            var m = new ChromeWordMap(source, part);
-            if (part.Count != 2 || part[1].Contains("Hidden") || !m.Locate(1, new WordCue(0, new[] { "first", "résumé", "third" }),
-                out start, out end, out first, out last) || source.Substring(start, end - start) != name) return false;
-            if (!m.Locate(1, new WordCue(0, new[] { "third", "[unk]", null }),
-                out start, out end, out first, out last) || source.Substring(start, end - start) != "&#8722;$25") return false;
-        }
+        var resumed = ChromeWordMap.Sections(fromCell);
+        if (resumed.Count != 1 || resumed[0] != "We received \u2212$25 today.") return false;
         const string amount = "Reserve $25 today. Bill $25 tomorrow.";
         var numbers = new ChromeWordMap(amount, ChromeWordMap.Sections(amount));
         if (!numbers.Locate(0, new WordCue(10, new[] { "bill", "[unk]", "tomorrow" }),

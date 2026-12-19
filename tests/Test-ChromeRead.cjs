@@ -520,6 +520,72 @@ async function testMailLines(page, worker) {
     await worker.evaluate(session => globalThis.fixtureBridge.emit({type: 'clear', session}), read.session);
 }
 
+async function testOpenGmail(page, worker, send) {
+    await page.reload();
+    await page.bringToFront();
+    const first = await waitTarget(worker, 'gmail');
+    await worker.evaluate(() => { fixtureBridge.messages.length = 0; });
+    await page.locator('[role="main"]').evaluate(main => {
+        main.innerHTML = '<h2>Thread subject</h2><div class="adn"><div id="header">Sender and date</div>' +
+            '<div data-message-id="a"><div class="a3s"><div>From: Alex<br>To: Team<br>Subject: Plan</div>' +
+            '<p><b>Hi team, </b><span id="one">Confirm the change.</span></p>' +
+            '<p><span id="two">Call tomorrow.</span></p><div class="gmail_quote">Previous</div></div></div></div>' +
+            '<div class="adn" data-message-id="b"><div data-message-body><span id="other">Different message.</span></div></div>' +
+            '<div role="dialog"><div data-message-id="draft"><div contenteditable="true" class="a3s" id="draft">Draft.</div></div></div>';
+    });
+    const capture = () => send({type:'rr.capture'});
+    const clear = session => worker.evaluate(session => fixtureBridge.emit({type:'clear',session,completed:true}), session);
+    const cancelled = session => pollWorker(worker, id => fixtureBridge.messages.some(m =>
+        m.type === 'cancel' && m.session === id), session, 'cancellation of the old Gmail session');
+    await pollWorker(worker, () => !fixtureBridge.current('gmail'), null, 'ambiguous thread to withdraw');
+    assert.equal((await capture()).ok, false, 'Multiple expanded bodies require an explicit choice.');
+    assert.equal((await send({type:'rr.toolbarCapture',target:first.target})).ok,false);
+    await page.locator('#one').hover();
+    assert.equal((await capture()).ok,false,'Hover alone cannot choose an email.');
+    await page.evaluate(() => {
+        const selection = getSelection();
+        selection.setBaseAndExtent(document.querySelector('#two').firstChild,0,document.querySelector('#other').firstChild,5);
+    });
+    assert.equal((await capture()).ok,false,'A selection across messages must not be read.');
+    await selectNode(page,'#two');
+    const excerpt = await capture();
+    assert.equal(excerpt.text,'Call tomorrow.');
+    await send({type:'rr.clear',session:excerpt.session});
+    await page.evaluate(() => getSelection().removeAllRanges());
+
+    await page.locator('#header').click();
+    const read = await readFromToolbar(worker,'gmail');
+    sameText(read.text,'Confirm the change. Call tomorrow.');
+    await page.locator('#other').click();
+    await cancelled(read.session);
+    await waitTarget(worker,'gmail',read.target);
+    const second = await readFromToolbar(worker,'gmail');
+    assert.equal(second.text,'Different message.');
+    await page.locator('[data-message-id="b"]').evaluate(el => el.dataset.messageId = 'reused');
+    await cancelled(second.session);
+    assert.equal((await capture()).ok,false,'A recycled message cannot inherit the clicked identity.');
+
+    for (const [i,selector] of ['#one','#two'].entries()) {
+        await page.locator(selector).hover();
+        await page.getByRole('button',{name:'Read from this paragraph'}).click({timeout:3500});
+        const part = await waitMessage(worker,'read',3 + i);
+        sameText(part.text,read.text);
+        assert.equal(part.offset,part.text.indexOf(i ? 'Call' : 'Confirm'));
+        await clear(part.session);
+        await page.waitForFunction(() => !CSS.highlights.has('rr-spoken-word'));
+    }
+    const chosen = await readFromToolbar(worker,'gmail');
+    sameText(chosen.text, read.text);
+    await page.locator('[data-message-id="a"]').evaluate(el => el.style.display = 'none');
+    await cancelled(chosen.session);
+    await page.locator('#draft').focus();
+    await selectNode(page,'#draft');
+    assert.equal((await capture()).ok,false,'Draft text cannot be read.');
+    assert.equal(await worker.evaluate(() => fixtureBridge.messages.filter(m => m.type === 'read').length),5,
+        'Only the five deliberate Play/Read requests can start speech.');
+    console.log('Gmail: explicit thread choice, single-body selection, cancellation, paragraph starts, draft and end boundaries passed.');
+}
+
 async function run() {
     const confluence = require('./Test-ChromeConfluence.cjs');
     const editor = require('./Test-ChromeConfluenceEditor.cjs');
@@ -611,7 +677,10 @@ async function run() {
             await page.goto(url);
             await testToolbarRouting(context, page, worker, surface, url);
             await testControls(page, worker, surface);
-            if (surface === 'gmail') await testMailLines(page, worker);
+            if (surface === 'gmail') {
+                await testMailLines(page, worker);
+                await testOpenGmail(page, worker, send);
+            }
             await require('./Test-ChromeNarration.cjs')({surface, page, worker, send, sameText,
                 selectNode, waitTarget, readFromToolbar, waitMessage, pollWorker});
             await page.locator(surface === 'gmail' ? '.a3s' : '[data-testid="issue.views.field.rich-text.description"]')

@@ -15,8 +15,9 @@
   document.documentElement.removeAttribute(PAINT_MARK);
   document.documentElement.querySelector(':scope > canvas[data-rr-rounded-overlay]')?.remove();
   document.documentElement.querySelector(':scope > button[data-rr-return-word]')?.remove();
-  const GMAIL_BODY = '.a3s, [data-message-id] [data-message-body]';
-  const GMAIL_MESSAGE = '[data-message-id], [data-legacy-message-id], .adn';
+  const GMAIL_BODY = '.a3s, [data-message-body]';
+  const GMAIL_ID = '[data-message-id], [data-legacy-message-id]';
+  const GMAIL_MESSAGE = GMAIL_ID + ', .adn';
   const GMAIL_EXTRAS = 'footer, [role="contentinfo"], [role="doc-noteref"], [role="doc-footnote"], [role="doc-endnotes"], .footnotes, .MsoFootnoteText, .MsoFootnoteReference, .gmail_signature, [data-smartmail="gmail_signature"], .moz-signature, #Signature, .gmail_quote, .gmail_attr, .gmail_extra, .yahoo_quoted, blockquote[type="cite"]';
   const JIRA_DESCRIPTION = '[data-testid="issue.views.field.rich-text.description"], [data-testid="issue.views.field.rich-text.description-content"], [data-testid="issue-description"], #description-val';
   const JIRA_CONTENT = '.ak-renderer-document, [data-testid="renderer"], [data-node-type="document"]';
@@ -67,7 +68,7 @@
     const rows = Array.from(el.rows);
     if (el.caption || el.tHead || rows.some(row => Array.from(row.cells).some(cell => cell.tagName === 'TH'))) return true;
     // Treat plain multi-row/column tables as data unless they are wrappers
-    // around nested tables. Classification only exempts values from mail-footer inference.
+    // around nested tables.
     return !el.querySelector('table') && (rows.length > 1 || rows.some(row => row.cells.length > 1));
   }
 
@@ -79,17 +80,17 @@
     const greeting = /^(?:hi|hello|hey|dear|greetings|good (?:morning|afternoon|evening))\b/i.exec(value);
     if (greeting) {
       const rest = value.slice(greeting[0].length);
-      const address = /^(?:,? (?:team|everyone|all|there|folks|friends|[\p{Lu}][\p{L}’'-]*)(?: (?:and |& )?[\p{Lu}][\p{L}’'-]*){0,3})?(?:\s*[,!:—–.-](?:\s+|$)|$)/u.exec(rest);
+      const address = /^(?:,? (?:team|everyone|everybody|all|there|folks|friends|[\p{Lu}][\p{L}’'-]*)(?: (?:and |& )?[\p{Lu}][\p{L}’'-]*){0,3})?(?:\s*[,!:—–.-](?:\s+|$)|$)/u.exec(rest);
       if (address) return greeting[0].length + address[0].length;
     }
-    // A bare name can also be the subject of a sentence. Require direct address.
-    return /^(?!(?:Reminder|Important|Note|Update|Action|Question|Summary|Details|Today|Tomorrow|Yesterday|First|Next|Also|However|Finally|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b)\p{Lu}[\p{L}’'-]*(?: \p{Lu}[\p{L}’'-]*)?[,:\u2014](?:$| +(?=(?:[Yy]ou|[Yy]our|[Cc]an you|[Cc]ould you|[Ww]ould you|[Pp]lease)\b))/u.exec(value)?.[0].length || 0;
+    // A bare name can also be a heading or the subject of a sentence.
+    // Leave inline labels such as "Security: Please bring ID" intact.
+    if (/^(?:Reminder|Important|Note|Update|Action|Question|Summary|Details|Security|Date|Time|Attachments?|Today|Tomorrow|Yesterday|First|Next|Also|However|Finally|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/.test(value)) return 0;
+    return /^\p{Lu}[\p{L}’'-]*(?: \p{Lu}[\p{L}’'-]*)?(?::$|[,—](?:$| +(?=(?:[Yy]ou|[Yy]our|[Cc]an you|[Cc]ould you|[Ww]ould you|[Pp]lease|[Hh]ere|[Tt]hank|[Tt]hanks|I|[Ww]e)\b)))/u.exec(value)?.[0].length || 0;
   }
 
-  function mailFooterLines(lines, tableLines) {
-    // A contact directory may legitimately contain "Regards", a street, an
-    // unsubscribe link, or a phone number. Only the surrounding prose can start a footer.
-    const values = lines.map((line,i) => tableLines.has(i) ? '' : line[0]);
+  function mailOmissions(lines) {
+    const values = lines.map(line => line[0]);
     const ignored = new Set();
     const postscript = /^(?:p\.?\s*s\.?(?=\s|:)|postscript\b)/i;
     const signoff = /^(?:thanks(?: again| so much)?|thank you(?: very much)?|many thanks|(?:best|kind|warm) regards|best(?: wishes)?|regards|sincerely|cheers|respectfully|blessings|all the best)[,!.\s]*$/i;
@@ -106,20 +107,35 @@
       /^(?:[\p{Lu}][\p{L}’'.-]*|&)(?:[\s,/|–-]+(?:[\p{Lu}][\p{L}’'.-]*|&|of|the|for|and|de|van)){0,7}$/u.test(value) ||
       (!/[.!?]\s|[!?]$/.test(value) && /\b(?:director|officer|manager|president|coordinator|specialist|assistant|founder|consultant)\b/i.test(value)));
 
+    // Copied fields before the first sentence describe this message. A second
+    // header block below the prose introduces history, even without a divider.
+    const field = /^(?:from|to|cc|bcc|reply[- ]to|sender|subject|mailed-by|signed-by)\s*:/i;
+    const detail = /^(?:date|sent(?: on)?|security|attachments?)\s*:/i;
+    let opening = 0;
+    while (opening < values.length && (utilityLine(values[opening]) || !/[\p{L}\p{N}]/u.test(values[opening])))
+      ignored.add(opening++);
+    // "Date: Friday" by itself can be a meeting detail.
+    let headerEnd = opening, hasField = false;
+    while (headerEnd < values.length && (field.test(values[headerEnd]) || detail.test(values[headerEnd]))) {
+      if (field.test(values[headerEnd])) hasField = true;
+      headerEnd++;
+    }
+    if (hasField) while (opening < headerEnd) ignored.add(opening++);
     // A quoted message has its own P.S. and signature. Stop at its header
     // before considering any postscript in the sender's own message.
     const quote = values.findIndex((value, i) =>
       /^(?:-+\s*(?:original message|forwarded message)\s*-+|begin forwarded message:|on .{3,300} wrote:)$/i.test(value) ||
-      (/^from:\s+\S/i.test(value) && values.slice(i + 1, i + 5).filter(v => /^(?:sent|date|to|subject):\s+\S/i.test(v)).length >= 2));
+      (i > opening && /^from\s*:/i.test(value) && (field.test(values[i + 1]) || detail.test(values[i + 1]) ||
+        /\s(?:sent|date|to|subject)\s*:/i.test(value))));
     // Fine print can span many paragraphs after a signature. Find its start
     // before looking backwards for the sender's contact block.
-    const notes = values.findIndex((v,i) => i > 0 && (/^(?:(?:footnotes|endnotes)\s*:?$|[†‡]|confidentiality (?:notice|statement|disclaimer)\b)/i.test(v) ||
+    const notes = values.findIndex((v,i) => i > opening && (/^(?:(?:footnotes|endnotes)\s*:?$|[†‡]|(?:confidentiality|legal|privacy) (?:notice|statement|disclaimer)\b|disclaimer\s*:|this (?:e-?mail|message)\b.{0,100}\b(?:confidential|intended (?:only|solely) for)\b)/i.test(v) ||
       (/^\*\S/.test(v) && values.slice(Math.max(0,i-8),i).some(line => signoff.test(line) || contact(line)))));
     const end = Math.min(quote < 0 ? values.length : quote, notes < 0 ? values.length : notes);
     for (let i = end; i < values.length; i++) ignored.add(i);
-    let start = 0;
+    let start = opening;
     // Each P.S. starts fresh prose, including when it follows a signature block.
-    for (let next = 0; next <= end; next++) {
+    for (let next = start; next <= end; next++) {
       if (next < end && !postscript.test(values[next])) continue;
       for (let i = start; i < next; i++) {
         const line = values[i];
@@ -130,6 +146,12 @@
       // beside a name/title, or a recognized closing. Never drop lone prose by keyword.
       for (let i = next - 1; i >= start; i--) {
         if (ignored.has(i)) continue;
+        if (i > start && (/^(?:https?:\/\/|www\.)\S+$/i.test(values[i]) ||
+            values[i].split(/\s*[|•·]\s*/u).every(part =>
+              /^(?:follow us(?: on)?|facebook|instagram|linkedin|twitter|youtube)$/i.test(part)))) {
+          ignored.add(i);
+          continue;
+        }
         const inline = values[i].match(/^([^,]{1,32}), (.{1,75})$/);
         if (signoff.test(values[i]) || values[i] === '--' ||
             (inline && signoff.test(inline[1]) && identity(inline[2]))) {
@@ -155,16 +177,15 @@
         for (let i = first; i < next; i++) ignored.add(i);
       start = next;
     }
-    return ignored;
+    return {ignored,opening};
   }
 
   // Project the retained spans back to their original text nodes. Each added
   // space replaces an ellipsis, and each line break keeps the original paragraph.
-  function filterNarration(original, sourceSegments, site, automatic, tableLines) {
+  function filterNarration(original, sourceSegments, site, automatic) {
     const lines = [...original.matchAll(/[^\n]+/g)];
     const mail = automatic && site === 'gmail';
-    const ignored = mail ? mailFooterLines(lines,tableLines) : new Set();
-    const greeting = mail && !tableLines.has(0) && lines.length ? mailGreetingLength(lines[0][0]) : 0;
+    const {ignored,opening} = mail ? mailOmissions(lines) : {ignored:new Set(),opening:-1};
     const segments = [], snapshots = new Map();
     let text = '', cursor = 0;
     function appendField(field, sourceOffset, gap) {
@@ -194,7 +215,7 @@
     for (const [i, line] of lines.entries()) {
       if (ignored.has(i)) continue;
       let gap = '\n';
-      const skip = i === 0 ? greeting : 0;
+      const skip = i === opening ? mailGreetingLength(line[0]) : 0;
       for (const field of line[0].slice(skip).matchAll(/[^\t]+/g)) {
         if (!/[\p{L}\p{N}]/u.test(field[0])) continue;
         appendField(field[0], line.index + skip + field.index, gap);
@@ -249,9 +270,51 @@
     return roots.filter(el => !roots.some(other => other !== el && other.contains(el)));
   }
 
+  function gmailBodyOpen(body) {
+    return body.matches(GMAIL_BODY) && body.closest(GMAIL_MESSAGE) && rendered(body) &&
+      !body.closest(EDITOR + ',[role="dialog"],[aria-modal="true"],nav,aside,[role="navigation"]');
+  }
+
   function gmailBodies() {
-    return uniqueRoots([...document.querySelectorAll(GMAIL_BODY)].filter(el =>
-      rendered(el) && !el.closest('[contenteditable="true"],[role="textbox"],[role="dialog"]')));
+    return uniqueRoots([...document.querySelectorAll(GMAIL_BODY)].filter(gmailBodyOpen));
+  }
+
+  // The header can be a sibling of Gmail's message-ID wrapper. Bind that
+  // interaction to its one expanded body, never to its position in the thread.
+  function gmailIdentity(element) {
+    const owner = element.closest(GMAIL_ID) || element.closest('.adn');
+    return {owner, key:JSON.stringify([owner?.dataset.messageId, owner?.dataset.legacyMessageId])};
+  }
+
+  function sameGmailIdentity(element, saved) {
+    const {owner,key} = gmailIdentity(element);
+    return owner === saved.owner && key === saved.key;
+  }
+
+  function rememberGmailMessage(element) {
+    const shell = element.closest(GMAIL_MESSAGE);
+    if (!shell) return;
+    const bodies = gmailBodies().filter(body => shell.contains(body));
+    // A trusted press on a collapsed header can precede the body mounting.
+    const body = bodies.find(body => body.contains(element)) || (bodies.length === 1 ? bodies[0] : null);
+    const target = body || shell;
+    lastGmailMessage = {target, url:location.href, ...gmailIdentity(target)};
+    if (passage && body !== passage.roots[0]) stale();
+    scheduleToolbarPresence();
+  }
+
+  function chosenGmailBody(bodies) {
+    const saved = lastGmailMessage;
+    if (saved && saved.url === location.href && sameGmailIdentity(saved.target, saved)) {
+      const matches = bodies.filter(body => saved.target.contains(body));
+      if (matches.length === 1) {
+        const body = matches[0];
+        if (saved.target !== body) lastGmailMessage = {target:body, url:location.href, ...gmailIdentity(body)};
+        return body;
+      }
+    }
+    lastGmailMessage = null;
+    return bodies.length === 1 ? bodies[0] : null;
   }
 
   function jiraDescriptions() {
@@ -505,16 +568,15 @@
     if (site === 'gmail') {
       const bodies = gmailBodies();
       if (range) {
-        const roots = bodies.filter(el => range.intersectsNode(el));
-        if (!roots.length) throw Error('Select text inside an expanded email message.');
-        return { roots, range, mode: 'selection' };
+        const body = bodies.find(el => el.contains(range.commonAncestorContainer));
+        if (!body || [range.startContainer,range.endContainer].some(node => {
+          const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+          return el.closest(EDITOR) || !visibleSelectionEndpoint(el);
+        })) throw Error('Select text inside just one expanded email message.');
+        return { roots:[body], range, mode: 'selection' };
       }
-      const focused = active?.closest(GMAIL_MESSAGE);
-      const inFocus = focused ? bodies.filter(el => focused.contains(el)) : [];
-      const lastClicked = lastGmailMessage?.url === location.href &&
-        bodies.find(el => lastGmailMessage.element.contains(el) && onscreen(el));
-      const body = inFocus.length === 1 ? inFocus[0] : lastClicked || bodies.filter(onscreen).at(-1) ||
-        (bodies.length === 1 ? bodies[0] : null);
+      const body = chosenGmailBody(bodies);
+      if (!body && bodies.length > 1) throw Error('Click inside the email you want to read, then press Read.');
       if (!body) throw Error('Open or expand the email you want to read.');
       return { roots: [body], range, mode: 'message' };
     }
@@ -563,8 +625,7 @@
     }
     if (site === 'gmail') {
       const body = el.closest(GMAIL_BODY);
-      return body && !el.closest(GMAIL_EXTRAS) && rendered(body) &&
-        !body.closest('[contenteditable="true"],[role="textbox"],[role="dialog"]') ? body : null;
+      return body && !el.closest(GMAIL_EXTRAS) && gmailBodyOpen(body) ? body : null;
     }
     const field = el.closest(JIRA_DESCRIPTION);
     if (field) {
@@ -624,6 +685,17 @@
       }
       at = walker.previousNode();
     }
+    // A greeting can share a paragraph with prose and use a separate styled
+    // span. Anchor Play to the first retained word in this visual paragraph.
+    if (anchor && currentRoute().source === 'gmail' && !readableHover(block,anchor.node,anchor.offset)) {
+      walker.currentNode = anchor.node;
+      for (let part = anchor.node; part; part = walker.nextNode()) {
+        const min = part === anchor.node ? anchor.offset : 0;
+        const word = hoverScope?.byNode.get(part)?.find(([from]) => from >= min);
+        if (word) return {node:part,offset:word[0]};
+        if (part === node) break;
+      }
+    }
     return anchor;
   }
 
@@ -633,9 +705,6 @@
       site === 'confluence' ? OFF_LIMITS + ',' + CONFLUENCE_EXTRA : OFF_LIMITS;
     const segments = [];
     const articleLayout = site === 'article' ? new Map() : null;
-    const tableLines = new Set();
-    let lineIndex = 0;
-    let previousCell = null;
     let text = '', gap = '';
     function space(line = false) { if (line || !gap) gap = line ? '\n' : ' '; }
     // A selection inside one marked signature/quotation is deliberate. A selection extending
@@ -643,7 +712,7 @@
     const container = range?.commonAncestorContainer;
     const selectedExtra = site === 'gmail' && container &&
       (container.parentElement && (container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement).closest(GMAIL_EXTRAS));
-    function visit(node, root, table = null, cell = null) {
+    function visit(node, root) {
       if (range && !range.intersectsNode(node)) return;
       if (node.nodeType === Node.TEXT_NODE) {
         if (articleLayout && !articleVisible(node,articleLayout)) return;
@@ -653,17 +722,8 @@
         for (const part of raw.slice(start, end).matchAll(/\s+|\S+/gu)) {
           const chunk = part[0];
           if (/^\s/u.test(chunk)) { space(chunk.includes('\n') && retainsLineBreaks(node)); continue; }
-          if (cell && previousCell && cell !== previousCell) {
-            const row = cell.closest('tr,[role="row"]');
-            if (row && row === previousCell.closest('tr,[role="row"]')) gap = '\t';
-          }
-          if (text && gap) {
-            text += gap;
-            if (gap === '\n') lineIndex++;
-          }
+          if (text && gap) text += gap;
           gap = '';
-          if (table || cell) tableLines.add(lineIndex);
-          previousCell = cell;
           const offset = start + part.index;
           segments.push({ at: text.length, end: text.length + chunk.length, node, offset });
           text += chunk;
@@ -676,27 +736,16 @@
       if ((el !== editor && el.matches(omit)) || (articleLayout && el !== root && el.matches(ARTICLE)) ||
           (site === 'gmail' && el.matches(GMAIL_EXTRAS) &&
           el !== selectedExtra && !el.contains(selectedExtra || null))) { space(); return; }
-      if (site === 'jira' && !table && !cell && el !== root && (el.matches('[role="heading"],h1,h2,h3,h4') &&
+      if (el.matches(TABLE) && dataTable(el)) { space(true); return; }
+      if (site === 'jira' && el !== root && (el.matches('[role="heading"],h1,h2,h3,h4') &&
           el.textContent.trim() === 'Description' && roots.includes(el.closest(JIRA_DESCRIPTION)))) return;
       const style = getComputedStyle(el);
       if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0' ||
           (style.webkitTextSecurity && style.webkitTextSecurity !== 'none') || style.contentVisibility === 'hidden' ||
           style.clipPath === 'inset(50%)' || style.clip === 'rect(0px, 0px, 0px, 0px)') return;
       const block = readingBlock(el, style);
-      if (el.matches(TABLE)) table = dataTable(el) ? el : null;
-      if (table && el.matches(CELL)) cell = el;
       if (block) space(true);
-      // HTML draws header rows before the body and footer rows last, regardless
-      // of source order. Visit the section itself so its visibility still applies.
-      if (el.tagName === 'TABLE' && (el.tHead || el.tFoot)) {
-        if (el.caption) visit(el.caption, root, table, cell);
-        if (el.tHead) visit(el.tHead, root, table, cell);
-        for (const child of el.childNodes)
-          if (child !== el.caption && child !== el.tHead && child !== el.tFoot) visit(child, root, table, cell);
-        if (el.tFoot) visit(el.tFoot, root, table, cell);
-      } else {
-        for (const child of el.childNodes) visit(child, root, table, cell);
-      }
+      for (const child of el.childNodes) visit(child, root);
       if (block) space(true);
     }
     for (const root of roots) {
@@ -706,12 +755,16 @@
       space(true);
       // A generic selection may have its common ancestor inside a table.
       // Gmail/Jira start inside their own message/issue, even if the app wraps it in a grid.
-      const table = (site === 'web' || selectedWebText) && root.closest(TABLE);
-      visit(root, root, table && dataTable(table) ? table : null);
+      if (site === 'web' || site === 'article' || selectedWebText) {
+        let ancestor = root.parentElement?.closest(TABLE);
+        while (ancestor && !dataTable(ancestor)) ancestor = ancestor.parentElement?.closest(TABLE);
+        if (ancestor) continue;
+      }
+      visit(root, root);
     }
-    const result = filterNarration(text, segments, site, !range, tableLines);
+    const result = filterNarration(text, segments, site, !range);
     if (result.text.length > MAX_CHARS) throw Error('That passage is too long. Select a shorter excerpt.');
-    if (!result.text || (site === 'jira' && !range && !tableLines.size && /^(?:add (?:a )?description[.\s…]*|none)$/i.test(result.text)))
+    if (!result.text || (site === 'jira' && !range && /^(?:add (?:a )?description[.\s…]*|none)$/i.test(result.text)))
       throw Error('There is no readable text in that passage.');
     return result;
   }
@@ -860,11 +913,20 @@
     const initialTarget = currentToolbarTarget();
     const extracted = extract(chosen, site);
     passage = { ...chosen, ...extracted, source:site, session: token(), url: location.href, playing: false, initialTarget };
+    if (site === 'gmail') passage.message = gmailIdentity(chosen.roots[0]);
     playbackState = {state:'preparing'};
     updatePlayer();
     observer = new MutationObserver(records => {
       if (!passage) return;
       if (passage.url !== location.href || passage.roots.some(root => !root.isConnected)) { stale(); return; }
+      if (passage.message) {
+        const body = passage.roots[0];
+        if (records.some(record => record.target.contains(body) || body.contains(record.target)) &&
+            (!sameGmailIdentity(body, passage.message) || !gmailBodyOpen(body) ||
+             records.some(record => record.type === 'childList' && body.contains(record.target)))) {
+          stale(); return;
+        }
+      }
       if (chosen.mode === 'article' && (articleStructureChanged(records) || records.some(record =>
           record.type === 'attributes' && chosen.roots.some(root => root.contains(record.target) || record.target.contains(root)))) &&
           !articleStillVisible(passage)) { stale(); return; }
@@ -873,6 +935,8 @@
       if (changed && [...passage.snapshots].some(([node, value]) => !node.isConnected || node.data !== value)) stale();
     });
     const changes = {subtree:true,childList:true,characterData:true};
+    if (site === 'gmail') changes.attributeFilter = ['data-message-id','data-legacy-message-id','data-message-body',
+      'class','style','hidden','inert','aria-hidden','aria-modal','contenteditable','role'];
     if (chosen.mode === 'article') changes.attributeFilter = ['class','style','hidden','inert','aria-hidden','aria-modal','open'];
     observer.observe(document.documentElement,changes);
     return { ok: true, session: passage.session, text: passage.text, source: site, mode: chosen.mode };
@@ -904,7 +968,7 @@
     const old = toolbarTarget, range = chosen.range;
     // Some split panes reuse the same rendered node and URL when another message opens.
     const owners = site !== 'gmail' && site !== 'jira' ? [] : chosen.roots.map(root => root.closest(site === 'gmail' ?
-      '[data-message-id],[data-legacy-message-id]' : '[data-issue-key],[data-issue-id]'));
+      GMAIL_ID : '[data-issue-key],[data-issue-id]'));
     const keys = owners.map(owner => owner && JSON.stringify(site === 'gmail' ?
       [owner.dataset.messageId, owner.dataset.legacyMessageId] : [owner.dataset.issueKey, owner.dataset.issueId]));
     if (old && old.url === location.href && old.mode === chosen.mode &&
@@ -1012,6 +1076,7 @@
       if (!scope || eligibleParagraph(paragraph) !== paragraph) return { ok: false, reason: 'That paragraph is no longer readable.' };
       if (passage) finish(false);
       const site = currentRoute().source;
+      if (site === 'gmail') rememberGmailMessage(scope);
       const chosen = site === 'confluence' || site === 'web' ? choosePassage(null) :
         {roots:[scope], range:null, mode:site === 'gmail' ? 'message' : 'description'};
       const result = begin(chosen, site);
@@ -1446,7 +1511,8 @@
       if (message?.type === 'rr.capture') return capture();
       if (!passage || message?.session !== passage.session) return { ok: false, reason: 'This passage has ended.' };
       if (message.type === 'rr.clear') { finish(true,Boolean(message.ended)); return { ok: true }; }
-      if (location.href !== passage.url || passage.roots.some(el => !el.isConnected)) {
+      if (location.href !== passage.url || passage.roots.some(el => !el.isConnected) ||
+          (passage.message && !sameGmailIdentity(passage.roots[0],passage.message))) {
         stale(); return { ok: false, reason: 'The page changed.' };
       }
       if (message.type === 'rr.cue') return cue(message);
@@ -1509,11 +1575,17 @@
       passage.userChangedSelection = true;
   }, true);
   if (currentRoute().source === 'gmail') {
-    document.addEventListener('pointerdown', event => {
-      if (!event.isTrusted || event.button !== 0) return;
-      const element = event.target instanceof Element && event.target.closest(GMAIL_MESSAGE);
-      if (element) lastGmailMessage = { element, url: location.href };
-    }, { capture: true, passive: true });
+    for (const event of ['pagehide','popstate','hashchange']) addEventListener(event, () => { lastGmailMessage = null; });
+    const interact = event => {
+      if (!event.isTrusted || !(event.target instanceof Element) || event.target.closest(EDITOR)) return;
+      if (event.type === 'pointerdown' ? event.button !== 0 : !['Tab','Enter',' '].includes(event.key)) return;
+      rememberGmailMessage(event.target);
+    };
+    document.addEventListener('pointerdown', interact, {capture:true,passive:true});
+    document.addEventListener('keyup', interact, true);
+    document.addEventListener('focusin', event => {
+      if (passage?.message && event.target.closest?.(EDITOR)) stale();
+    }, true);
   }
   if (window === top && (location.protocol === 'https:' || location.protocol === 'http:')) {
     // A client-rendered story may mount long after document_idle on a tab that

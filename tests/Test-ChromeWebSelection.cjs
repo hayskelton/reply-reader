@@ -93,21 +93,14 @@ async function run({page, context, wire, emit, reload, data}) {
     },null,{timeout:3500});
 
     // Select through all four columns of a data row, beginning and ending inside its edge cells.
-    const cut = wire.frames.length;
     await select(page,'first-cell',3,'last-cell',6);
     const worker = context.serviceWorkers().find(w => w.url().includes('/background.js'));
-    const desired = await worker.evaluate(async () => {
+    const captured = await worker.evaluate(async () => {
         const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
-        return chrome.tabs.sendMessage(tab.id,{type:'rr.toolbarTarget'});
+        return chrome.tabs.sendMessage(tab.id,{type:'rr.capture'});
     });
-    assert.equal(desired.source,'web');
-    const rowTarget = await wire.next(cut,(m,s) => m.type === 'presence' && m.target === desired.target && !s.destroyed,
-        'four-column selected table row');
-    const row = await press(rowTarget);
-    assert.equal(row.message.text,'imports\tC07\t180 units\t$14.80');
-    emit(row.socket,{type:'clear',session:row.message.session});
-    console.log('ordinary website: existing document survived the upgrade, toolbar read exactly the 40 selected words; ' +
-        'selection endpoints were restored, and a four-column table excerpt preserved both partial edge cells.');
+    assert.equal(captured.ok,false,'The four-column table selection must produce no speech.');
+    console.log('Ordinary website read the selected prose, restored selection endpoints and skipped a partial table row.');
     await require('./Test-ChromeWebPrivacy.cjs')({page,context,wire,emit,url});
 }
 

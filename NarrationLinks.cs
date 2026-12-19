@@ -32,8 +32,7 @@ internal static class NarrationLinks
         @"\((?<intro>[ \t]*(?:(?:see(?:\s+also)?|cf\.?|" + Cue + @")\s*[:.,]?\s*)?)\uE142" +
         @"(?:[ \t.,;·•|/_*&\-–—]|\band\b|\uE142)*\)", RegexOptions.IgnoreCase);
 
-    internal static string Mask(string text, IList<Tuple<int, int>> anchors, bool selected = false,
-        bool keepStandaloneLinks = false)
+    internal static string Mask(string text, IList<Tuple<int, int>> anchors, bool selected = false)
     {
         if (selected || string.IsNullOrEmpty(text) || anchors == null || anchors.Count == 0) return text;
         char[] shape = text.ToCharArray();
@@ -81,7 +80,7 @@ internal static class NarrationLinks
             }
             inSources = false;
             bool standaloneItem = sourceSuffix.Success && Layout.IsMatch(ListItem.Replace(lead, ""));
-            if (standaloneItem && (keepStandaloneLinks || inActions || MarkdownHeading.IsMatch(full) ||
+            if (standaloneItem && (inActions || MarkdownHeading.IsMatch(full) ||
                 Regex.IsMatch(lead, @"^\s*[-*+]\s+\[[ xX]\]"))) continue;
             if (!ListItem.IsMatch(full)) inActions = false;
             if (sourceSuffix.Success)

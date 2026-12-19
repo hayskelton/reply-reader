@@ -271,9 +271,8 @@ async function test(item) {
             assert.ok(ready && targets.some(row => row.seq > ready.seq && row.state === 'Reading'),
                 'The resident must report Ready and then Reading for ' + item.label + '.');
         }
-        const cells = 'Code Amount EXAMPLE −$27.50';
         const expected = {
-            web:[articleText], gmail:[item.body, cells], jira:[cells, item.body], confluence:[item.heading, item.body],
+            web:[articleText], gmail:[item.body], jira:[item.body], confluence:[item.heading, item.body],
             article:[item.heading, ...(item.paragraphs || [])]
         }[item.source].join(' ');
         assert.equal(captured?.text.replace(/\s+/gu, ' ').trim(), expected,

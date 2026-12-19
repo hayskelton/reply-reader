@@ -141,7 +141,7 @@ internal static class CloudDesktopSwitch
                         Check(sameRead() && playback.IsPaused && Named(tile, "Paused · Gmail message") != null, "Codex stole Pause");
                         await Click(tile, "Stop reading", codexWindow);
                         await Wait(() => Field<ReadRun>(app, "activeRun") == null && Field<ChromeReadRequest>(app, "chromeRequest") == null &&
-                            Named(tile, "Ready · Codex · table-only") != null, "Stop did not offer the actual foreground Codex reply", 15000);
+                            Named(tile, "Ready · Codex · surrounding") != null, "Stop did not offer the actual foreground Codex reply", 15000);
                         Check(GetForegroundWindow() == codexWindow && tile.Visible && tile.TopMost, "Stop hid the player or took focus");
                     }
                     finally { codex.StandardInput.Close(); if (!codex.WaitForExit(2000)) codex.Kill(); }
@@ -222,7 +222,7 @@ internal static class CloudDesktopSwitch
             var run = new ReadRun(folder);
             var review = new SpeechTranscriptReview(folder, run.Id);
             Set(app, "captureSpeechTranscripts", startCapture);
-            var passage = (Task)Invoke(app, "StreamPassageAsync", review, text, 1, buffer, run, CancellationToken.None, null);
+            var passage = (Task)Invoke(app, "StreamPassageAsync", review, text, 1, buffer, run, CancellationToken.None, null, true);
             Check(provider.Calls == 0, "A queued provider received " + provider.Calls +
                 " request(s) during " + (toolbar ? "toolbar lookup" : "a seek"));
             Check(!passage.IsCompleted && Field<bool>(app, "reading"), "Local opening did not stay active");
@@ -239,7 +239,7 @@ internal static class CloudDesktopSwitch
             Check(Field<LocalVoice>(app, "local") == null && Field<string>(app, "nextVoice") == null,
                 "Queued voice did not apply after the read ended");
             await (Task)Invoke(app, "StreamPassageAsync", null, "Next read.", 1, new SpeechBuffer(1), new ReadRun(folder),
-                CancellationToken.None, null);
+                CancellationToken.None, null, true);
             Check(provider.Calls == 1, "Expected the provider only for the next read");
         }
     }

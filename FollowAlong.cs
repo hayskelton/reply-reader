@@ -226,7 +226,9 @@ internal sealed class FollowAlong : IDisposable
                 foreach (var mark in clip.Marks)
                     Marks.Add(new TimedWord { Text = mark.Text, Start = start + mark.Start, End = start + mark.End,
                         Ordinal = clip.ModelTimed && tokenOffset >= 0 ? tokenOffset + mark.Ordinal : 0 });
-                tokenOffset = clip.ModelTimed && tokenOffset >= 0 ? tokenOffset + clip.TokenCount : -1;
+                // Recognition cannot supply reliable ordinals. The script still
+                // tells us where the next model-timed clip starts in this section.
+                tokenOffset = clip.TokenCount > 0 && tokenOffset >= 0 ? tokenOffset + clip.TokenCount : -1;
             }
             buffer.Append(clip.Pcm);
         }
@@ -235,7 +237,7 @@ internal sealed class FollowAlong : IDisposable
     internal static Task<LocalClip> AlignLocalAsync(byte[] pcm, string text, CancellationToken token)
     {
         return Task.Run(async () => {
-            var clip = new LocalClip { Pcm = pcm };
+            var clip = new LocalClip { Pcm = pcm, TokenCount = new PageWords(text).Count };
             IntPtr recognizer = IntPtr.Zero;
             try
             {
@@ -295,6 +297,34 @@ internal sealed class FollowAlong : IDisposable
             if (seconds >= current.Start && seconds < current.End) highlight = word - start;
             return true;
         }
+    }
+
+    internal double? SentenceOnset(string rest, double previous, double end, double expected)
+    {
+        var tokens = ScriptWord.Matches(rest.ToLowerInvariant());
+        if (tokens.Count == 0) return null;
+        double? best = null;
+        double score = double.MinValue;
+        lock (sync)
+        {
+            int count = words.Count + partial.Count;
+            if (count == 0) return null;
+            for (int i = CurrentWord(previous, count); i < count; i++)
+            {
+                var word = WordAt(i);
+                if (word.Start >= end) break;
+                if (word.Start <= previous + .12 || word.Text != tokens[0].Value) continue;
+                int matches = 1;
+                while (matches < Math.Min(4, tokens.Count) && i + matches < count &&
+                    WordAt(i + matches).Text == tokens[matches].Value) matches++;
+                if (matches < 2 && tokens.Count > 1) continue;
+                double value = matches * 2 - Math.Abs(word.Start - expected);
+                if (value <= score) continue;
+                score = value;
+                best = Math.Max(previous + .01, word.Start - .04);
+            }
+        }
+        return best;
     }
 
     internal WordCue GetWordCue(double seconds)

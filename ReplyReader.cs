@@ -760,7 +760,9 @@ internal sealed partial class ReplyReader : ApplicationContext
             paceOptions[index] = option;
             speed.DropDownItems.Add(option);
         }
-        shortcuts = new ShortcutWindow(() => ReadOrToggle("shortcut"), () => StopVia("shortcut"), ReadSelection);
+        shortcuts = new ShortcutWindow(() => ReadOrToggle("shortcut"), () => StopVia("shortcut"), ReadSelection, MoveSentence);
+        menu.Items.Add(shortcuts.PreviousRegistered ? "Previous sentence: Ctrl+Shift+F6" : "Previous sentence shortcut unavailable").Enabled = false;
+        menu.Items.Add(shortcuts.NextRegistered ? "Next sentence: Ctrl+Shift+F7" : "Next sentence shortcut unavailable").Enabled = false;
         menu.Items.Add(shortcuts.SelectionRegistered ? "Read selected text: Ctrl+Shift+F8" : "Selection shortcut unavailable").Enabled = false;
         menu.Items.Add(shortcuts.ReadRegistered ? "Read / Pause / Resume: Ctrl+Shift+F9" : "Read shortcut unavailable").Enabled = false;
         menu.Items.Add(shortcuts.StopRegistered ? "Stop: Ctrl+Shift+F10" : "Stop reading", null, (sender, args) => StopVia("tray"));
@@ -788,6 +790,22 @@ internal sealed partial class ReplyReader : ApplicationContext
         };
         AddVoiceMenu(bufferOption);
         if (local != null) local.Warm();
+        // All assigned speakers use one local model. Prime it with the fixed
+        // warm-up phrase while the tile starts. SpeakerFor still resolves the
+        // actual voice from the verified thread on every read.
+        foreach (var entry in agents.Entries)
+        {
+            string speaker = agents.Choice(entry);
+            if (speaker == "default") continue;
+            var shared = new LocalVoice(Models, speaker);
+            if (shared.Installed)
+            {
+                cachedSpeaker = shared;
+                shared.Warm();
+            }
+            else shared.Dispose();
+            break;
+        }
         menu.Items.Add(bufferOption);
         automaticSamplingUntil = PageSamples.ReadAutomaticDeadline(SettingsFolder);
         sampleMenu = new ToolStripMenuItem();
@@ -865,6 +883,7 @@ internal sealed partial class ReplyReader : ApplicationContext
             "follow_mode", followMode.ToString(), "voice_engine", VoiceId,
             "buffer_opening", bufferOpening && local == null, "read_shortcut", shortcuts.ReadRegistered,
             "selection_shortcut", shortcuts.SelectionRegistered,
+            "previous_sentence", shortcuts.PreviousRegistered, "next_sentence", shortcuts.NextRegistered,
             "stop_shortcut", shortcuts.StopRegistered, "quiet", quiet, "speech_transcript_capture", captureSpeechTranscripts,
             "speech_transcript_retention_days", SpeechTranscriptReview.RetentionDays,
             "highlight_replay_enabled", replayEnabled);
@@ -1021,6 +1040,25 @@ internal sealed partial class ReplyReader : ApplicationContext
         return new[] { section, count };
     }
 
+    private void MoveSentence(int step)
+    {
+        var audio = followAudio;
+        double? position = playback.ListenerSeconds;
+        if (activeRun == null || audio == null || !position.HasValue) return;
+        double? target = audio.SentenceTarget(position.Value, step);
+        if (!target.HasValue || !playback.SeekBuffered(target.Value, true)) return;
+        int section = playback.NavigationSection;
+        if (pageReply != null) pageReply.RequestSection(section, step);
+        if (tracker != null) tracker.Invalidate();
+        if (screenshotFollow != null) screenshotFollow.Invalidate();
+        previews.Clear();
+        nativeFrame = null;
+        HidePageHighlight();
+        if (chromeRequest != null) PublishChromeCue(-1, -1, -1, -1);
+        EventLog.Write("control", "control", step < 0 ? "previous_sentence" : "next_sentence",
+            "via", "shortcut", "state", activity, "section", section + 1);
+    }
+
     private void MoveSection(int step, string via)
     {
         double seconds;
@@ -1159,6 +1197,7 @@ internal sealed partial class ReplyReader : ApplicationContext
 
     private void ClearPreflight()
     {
+        WatchParagraphs(null);
         if (voicePreviewRequest != null) voicePreviewRequest.Cancel();
         preflightReply = null;
         preparedPage = null;
@@ -1273,12 +1312,20 @@ internal sealed partial class ReplyReader : ApplicationContext
                         ClearPreflight();
                         preflightReply = result.Text;
                     }
+                    WatchParagraphs(result);
                     var mode = followMode;
                     var sections = result.Sections;
-                    bool prepare = local != null && !result.Selected &&
+                    var speaker = SpeakerFor(result);
+                    bool prepare = (speaker ?? local) != null && !result.Selected &&
                         (result.Source == "saved-exact" || result.Source == "saved-similar") &&
                         sections.Count > 0 && result.Target != null && result.Target.CodexPane == null;
-                    if (prepare) PrepareLocalOpening(sections[0]);
+                    if (prepare && speaker == null) PrepareLocalOpening(sections[0]);
+                    if (speaker != null)
+                    {
+                        if (prepare) speaker.PrepareOpening(LocalVoice.Parts(sections[0]).FirstOrDefault());
+                        else speaker.Warm();
+                        voiceCheck = speaker.Label + " · local";
+                    }
                     string highlight = await Task.Run(() => CheckHighlight(result.Page, sections, mode,
                         result.Target != null && !result.Target.IsClaudeCode && !result.Selected));
                     if (!CanUpdateReadTarget(generation) || mode != followMode) return;
@@ -1297,7 +1344,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                     }
                     highlightCheck = highlight;
                     UpdatePreflightTile();
-                    if (sections.Count > 0 && Native.GetForegroundWindow() == target.Window)
+                    if (speaker == null && sections.Count > 0 && Native.GetForegroundWindow() == target.Window)
                         PrepareVoicePreview(result, sections[0], generation);
                 }
                 finally { previewRequest = null; }
@@ -1524,9 +1571,14 @@ internal sealed partial class ReplyReader : ApplicationContext
         activity = text;
         if (text == "Paused" && tracker != null) tracker.Suspend();
         reading = active;
+        if (!active) readingSpeaker = null;
         replayReview.Activity(active);
         if (!active) ApplyNextVoice();
-        if (active) PublishChromeStatus(true);
+        if (active)
+        {
+            WatchParagraphs(null);
+            PublishChromeStatus(true);
+        }
         icon.Text = TrayStatus(DisplayActivity);
         if (panel != null) panel.SetStatus(DisplayActivity, active);
         if (tile != null) tile.Sync(rate, activity, pageFallback);
@@ -2320,7 +2372,7 @@ internal sealed partial class ReplyReader : ApplicationContext
         return true;
     }
 
-    private async void Read(string trigger, ClaudePane requestedPane = ClaudePane.None)
+    private async void Read(string trigger, ClaudePane requestedPane = ClaudePane.None, ParagraphRequest paragraph = null)
     {
         bool tileVisible = tile != null && tile.Visible;
         var run = new ReadRun(SettingsFolder);
@@ -2346,6 +2398,11 @@ internal sealed partial class ReplyReader : ApplicationContext
             return;
         }
         bool claudeDesktop = Native.IsClaudeDesktopWindow(window);
+        if (paragraph != null && (claudeDesktop || window != paragraph.Preview.Target.Window || foreground != window))
+        {
+            run.Finish(ReadOutcome.Cancelled, ReadReason.TargetChanged);
+            return;
+        }
         if (requestedPane != ClaudePane.None && (!claudeDesktop || displayedTarget == null || displayedTarget.Window != window))
         {
             run.Finish(ReadOutcome.Cancelled, ReadReason.TargetChanged);
@@ -2395,7 +2452,8 @@ internal sealed partial class ReplyReader : ApplicationContext
                     return new ReplyLookupResult(null, failure: ReadReason.TargetChanged);
                 var targetTimer = Stopwatch.StartNew();
                 var current = CaptureCurrentTarget(out currentWindow, allowExposed: !tileVisible, requestedPane: requestedPane);
-                bool matches = ChatTarget.MatchesDisplay(shown, current, trustDisplay);
+                bool matches = paragraph == null ? ChatTarget.MatchesDisplay(shown, current, trustDisplay) :
+                    ChatTarget.Same(paragraph.Preview.Target, current);
                 if (!matches && currentWindow == window && foreground == window &&
                     ChatTarget.CanRefreshShortcut(trigger, shown, current, Native.GetForegroundWindow()))
                 {
@@ -2419,7 +2477,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                 if (claudeDesktop && !capture.IsCompleted)
                     await Task.WhenAny(capture, Task.Delay(350)).ConfigureAwait(false);
                 var verified = await VerifyReply(window, current, deadline.Token, allowExposed: !tileVisible,
-                    requestedPane: requestedPane, click: run).ConfigureAwait(false);
+                    requestedPane: requestedPane, click: run, paragraph: paragraph).ConfigureAwait(false);
                 if (!claudeDesktop && tileVisible && current == null && !verified.Selected && verified.Failure != ReadReason.TargetChanged)
                     return new ReplyLookupResult(null, failure: ReadReason.ChatTitleUnavailable);
                 return verified;
@@ -2429,14 +2487,15 @@ internal sealed partial class ReplyReader : ApplicationContext
             {
                 result = await ReadRun.WaitForLookupAsync(lookup, deadline.Token);
                 if (activeRun != run) return;
-                if (result.Failure == ReadReason.TargetChanged ||
+                if (result.Failure == ReadReason.TargetChanged || (paragraph != null && Native.GetForegroundWindow() != window) ||
                     Native.FindReadWindow(Native.GetForegroundWindow(), allowExposed: !tileVisible) != window)
                 {
                     StopRead(ReadReason.TargetChanged);
                     SetReadTarget(result.Failure == ReadReason.TargetChanged ? result.Target : null, ReadTargetState.Checking);
                     nextTargetCheck = 0;
                     RefreshReadTarget();
-                    Tell("The chat changed. Check the tile and press Read again.", true, "TargetChanged", run.Id);
+                    Tell(paragraph == null ? "The chat changed. Check the tile and press Read again." :
+                        "The paragraph changed. Hover over it again.", true, "TargetChanged", run.Id);
                     return;
                 }
             }
@@ -2501,7 +2560,8 @@ internal sealed partial class ReplyReader : ApplicationContext
         run.Set("chat_title", result.Target == null ? null : result.Target.Title);
         SetReadTarget(result.Target, ReadTargetState.Reading, result.Note);
         nextTargetCheck = followClock.ElapsedMilliseconds + 15000;
-        var opening = local == null ? ResolveOpening(result) : null;
+        readingSpeaker = SpeakerFor(result);
+        var opening = paragraph == null && ActiveVoice == null ? ResolveOpening(result) : null;
         run.Set("opening_buffered", opening != null);
         if (result.Page != null) result.Page.ForwardOnly = !claudeDesktop;
         screenshotFollow = !result.Selected && !claudeDesktop && result.Target != null &&
@@ -2526,7 +2586,8 @@ internal sealed partial class ReplyReader : ApplicationContext
     }
 
     private async Task<ReplyLookupResult> VerifyReply(IntPtr window, ChatTarget target, CancellationToken cancellation,
-        bool allowExposed = false, ClaudePane requestedPane = ClaudePane.None, ReadRun click = null)
+        bool allowExposed = false, ClaudePane requestedPane = ClaudePane.None, ReadRun click = null,
+        ParagraphRequest paragraph = null)
     {
         var elapsed = Stopwatch.StartNew();
         bool immediate = replyLookupGate.Wait(0, cancellation);
@@ -2558,6 +2619,12 @@ internal sealed partial class ReplyReader : ApplicationContext
                 return FindReply(window, cancellation, target, document, click);
             }, () => Native.CanReadWindow(window), cancellation);
             if (click != null) click.Set("lookup_body_ms", elapsed.ElapsedMilliseconds);
+            ParagraphHit hit = null;
+            if (paragraph != null && result != null && !result.Selected && result.Page != null)
+            {
+                using (Native.PhysicalPixelScope.Enter())
+                    hit = result.Page.ParagraphAt(paragraph.Hit.Anchor, result.Sections);
+            }
             elapsed.Restart();
             var after = CaptureCurrentTarget(out currentWindow, allowExposed, requestedPane);
             if (click != null && target != null && after == null && currentWindow == window &&
@@ -2569,11 +2636,31 @@ internal sealed partial class ReplyReader : ApplicationContext
             if (click != null) click.Set("lookup_after_ms", elapsed.ElapsedMilliseconds);
             if (result == null || currentWindow != window || !ChatTarget.Same(target, after))
                 return new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: after);
-            return new ReplyLookupResult(result.Text, result.Selected, result.Page, result.Failure, target, result.Sections)
+            var verified = new ReplyLookupResult(result.Text, result.Selected, result.Page, result.Failure, target, result.Sections)
             {
                 Source = result.Source,
                 EarlierReply = result.EarlierReply
             };
+            if (paragraph != null)
+                return paragraph.Apply(verified, hit) ??
+                    new ReplyLookupResult(null, failure: ReadReason.TargetChanged, target: after);
+            if (click != null && target != null && !result.Selected && result.Page != null &&
+                result.Sections != null && result.Sections.Count > 0 && result.Failure == ReadReason.None)
+            {
+                elapsed.Restart();
+                try
+                {
+                    click.Set("opening_scroll", result.Page.RevealOpening(() =>
+                        !cancellation.IsCancellationRequested && elapsed.ElapsedMilliseconds < 600));
+                }
+                catch (Exception error)
+                {
+                    // Accessibility providers can reject scrolling. Speech is still valid.
+                    click.Set("opening_scroll", error.GetType().Name);
+                }
+                click.Set("opening_scroll_ms", elapsed.ElapsedMilliseconds);
+            }
+            return verified;
         }
         finally { replyLookupGate.Release(); }
     }
@@ -2618,7 +2705,7 @@ internal sealed partial class ReplyReader : ApplicationContext
 
     private static ReplyLookupResult NarrationResult(string reply, string text, bool selected, PageReply page)
     {
-        var sections = ReadingSections.Split(text, !selected);
+        var sections = ReadingSections.Split(AgentVoices.Current.Value.NarrationBody(text), !selected);
         return sections.Count == 0
             ? new ReplyLookupResult(null, selected: selected, failure: ReadReason.NoReadableText)
             : new ReplyLookupResult(reply, selected: selected, page: page, sections: sections);
@@ -2649,8 +2736,8 @@ internal sealed partial class ReplyReader : ApplicationContext
     private async Task PrepareSpeech(IList<string> sections, ReadRun run, PageReply page, PreparedOpening opening,
         bool allowPageSampling, IntPtr claudeSampleTarget, bool startPaused = false)
     {
-        var transcriptReview = captureSpeechTranscripts && (local != null || speech.UsesRealtime) ? new SpeechTranscriptReview(SettingsFolder, run.Id) : null;
-        run.Set("voice_engine", VoiceId);
+        var transcriptReview = captureSpeechTranscripts && (ActiveVoice != null || speech.UsesRealtime) ? new SpeechTranscriptReview(SettingsFolder, run.Id) : null;
+        run.Set("voice_engine", ActiveVoice == null ? VoiceId : ActiveVoice.Id);
         run.Set("speech_transcript_capture", transcriptReview == null ? null : (object)true);
         run.Stage = ReadStage.SpeechGeneration;
         using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100)))
@@ -2661,7 +2748,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                 if (sections.Count == 0)
                     throw new OpenAiSpeechException(SpeechError.EmptyText, "There is no text to read in this reply.");
                 var audio = new SpeechBuffer(sections.Count);
-                if (local != null && followMode != FollowMode.Off) audio.LocalTiming = new FollowAlong.LocalTimeline();
+                if (ActiveVoice != null && followMode != FollowMode.Off) audio.LocalTiming = new FollowAlong.LocalTimeline();
                 if (page != null && page.PreparedLayout != null) run.Set("preflight_layout", true);
                 run.Measure(() => audio.BufferedSeconds, () => playback.PlayedSeconds);
                 run.Stage = ReadStage.Playback;
@@ -2698,10 +2785,13 @@ internal sealed partial class ReplyReader : ApplicationContext
                     string remaining = sections[section];
                     if (section == 0 && opening != null && remaining.StartsWith(opening.Text, StringComparison.Ordinal))
                     {
+                        audio.IndexPassage(opening.Text, true);
                         audio.Append(opening.Audio);
+                        audio.FinishPassage(followAlong);
                         remaining = remaining.Substring(opening.Text.Length);
                         run.Event("Used preflight opening");
                     }
+                    bool newSentence = opening == null || section != 0 || remaining == sections[section] || ReadingSections.EndsThought(opening.Text);
                     foreach (string passage in OpenAiSpeech.Passages(remaining))
                     {
                         await SpeechLookahead.WaitAsync(audio, playback, timeout, () => activeRun != run);
@@ -2710,7 +2800,8 @@ internal sealed partial class ReplyReader : ApplicationContext
                         run.Chars += passage.Length;
                         run.Requests++;
                         var mark = section == 0 ? run.Mark : (Action<string>)null;
-                        await StreamPassageAsync(transcriptReview, passage, section + 1, audio, run, timeout.Token, mark);
+                        await StreamPassageAsync(transcriptReview, passage, section + 1, audio, run, timeout.Token, mark, newSentence);
+                        newSentence = ReadingSections.EndsThought(passage);
                         if (activeRun != run) return;
                     }
                 }
@@ -2730,7 +2821,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                     FailRead(run, ReadOutcome.Failed, ReadReason.PlaybackError, "The selected audio could not be played.", error);
                 else
                     FailRead(run, ReadOutcome.Failed, ReadReason.SpeechError,
-                        local != null ? VoiceLabel + " could not generate speech. Check the local model or choose another voice." : speechError == null
+                        ActiveVoice != null ? ActiveVoice.Label + " could not generate speech. Check the local model or choose another voice." : speechError == null
                             ? "The speech provider could not connect. Check its settings and connection."
                             : speechError.Message, error);
             }
@@ -2742,7 +2833,7 @@ internal sealed partial class ReplyReader : ApplicationContext
     }
 
     private async Task StreamPassageAsync(SpeechTranscriptReview review, string passage, int section,
-        SpeechBuffer audio, ReadRun run, CancellationToken cancellation, Action<string> mark)
+        SpeechBuffer audio, ReadRun run, CancellationToken cancellation, Action<string> mark, bool newSentence)
     {
         var capture = review != null && captureSpeechTranscripts ? new SpeechTranscriptReview.Passage() : null;
         double start = audio.BufferedSeconds;
@@ -2754,11 +2845,11 @@ internal sealed partial class ReplyReader : ApplicationContext
         bool responseCompleted = false, rejected = false;
         try
         {
-            if (local != null)
+            if (ActiveVoice != null)
             {
                 if (mark != null) mark("Voice queued");
                 if (capture != null) { capture.LocalInput = true; capture.Complete(passage); }
-                var engine = local;
+                var engine = ActiveVoice;
                 foreach (var part in LocalVoice.Parts(passage))
                 {
                     var preview = audio.BufferedSeconds == 0 ? engine.OpeningFor(part) : null;
@@ -2769,6 +2860,8 @@ internal sealed partial class ReplyReader : ApplicationContext
                     if (!prepared) clip = await engine.GenerateCoreAsync(part, cancellation, false);
                     cancellation.ThrowIfCancellationRequested();
                     if (mark != null) mark("First audio received");
+                    audio.IndexPassage(part, newSentence);
+                    newSentence = ReadingSections.EndsThought(part);
                     if (audio.LocalTiming == null) audio.Append(clip.Pcm);
                     else
                     {
@@ -2779,10 +2872,12 @@ internal sealed partial class ReplyReader : ApplicationContext
                         run.Count("aligned_words", clip.Marks.Count);
                         audio.LocalTiming.Publish(audio, clip);
                     }
+                    audio.FinishPassage(followAlong);
                 }
                 responseCompleted = true;
                 return;
             }
+            audio.IndexPassage(passage, newSentence);
             Func<Task> narrate = () => capture == null
                 ? speech.StreamAsync(passage, audio.Append, cancellation, mark)
                 : speech.StreamAsync(passage, audio.Append, cancellation, mark, capture.Complete, capture.Append);
@@ -2791,6 +2886,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                 run.Count("rejected_narrations");
                 run.Event("Rejected narration discarded. Using local speech for this passage");
             });
+            audio.FinishPassage(followAlong);
             responseCompleted = true;
         }
         finally
@@ -2856,6 +2952,8 @@ internal sealed partial class ReplyReader : ApplicationContext
             EventLog.Write("app_exited");
             transcriptRetentionTimer.Dispose();
             targetTimer.Dispose();
+            if (paragraphTimer != null) paragraphTimer.Dispose();
+            if (paragraphButton != null) paragraphButton.Dispose();
             CancelTargetPreview();
             StopRead(ReadReason.ReaderClosed);
             ClearFollowAlong();
@@ -2864,6 +2962,7 @@ internal sealed partial class ReplyReader : ApplicationContext
             activeReply.Dispose();
             speech.Dispose();
             if (local != null) local.Dispose();
+            if (cachedSpeaker != null) cachedSpeaker.Dispose();
             shortcuts.Dispose();
             playback.Dispose();
             if (reviewWindow != null) reviewWindow.Dispose();
@@ -2922,7 +3021,8 @@ internal static class SelectedText
         string raw = range.GetText(limit + 1);
         if (string.IsNullOrWhiteSpace(raw) || raw.Length > limit) return null;
         string text = ActiveReply.MaskNarrationControls(owner, provider, range, raw, selected: true).Trim();
-        var sections = ReadingSections.Split(text, false);
+        var sections = ReadingSections.Split(Native.IsCodexWindow(window)
+            ? AgentVoices.Current.Value.NarrationBody(text) : text, false);
         if (sections.Count == 0) return null;
         var again = provider.GetSelection();
         if (again == null || again.Length != 1 ||
@@ -3094,10 +3194,13 @@ internal sealed class ShortcutWindow : NativeWindow, IDisposable
     internal readonly bool StopRegistered;
     internal readonly bool SelectionRegistered;
     private readonly Action selection;
+    private readonly Action<int> sentence;
+    internal readonly bool PreviousRegistered, NextRegistered;
 
-    internal ShortcutWindow(Action read, Action stop, Action selection)
+    internal ShortcutWindow(Action read, Action stop, Action selection, Action<int> sentence)
     {
         this.selection = selection;
+        this.sentence = sentence;
         this.read = read;
         this.stop = stop;
         CreateHandle(new CreateParams { Caption = "Codex Reply Reader shortcuts", Parent = new IntPtr(-3) });
@@ -3105,6 +3208,8 @@ internal sealed class ShortcutWindow : NativeWindow, IDisposable
         ReadRegistered = Native.RegisterHotKey(Handle, 1, ctrlShiftNoRepeat, (uint)Keys.F9);
         StopRegistered = Native.RegisterHotKey(Handle, 2, ctrlShiftNoRepeat, (uint)Keys.F10);
         SelectionRegistered = Native.RegisterHotKey(Handle, 3, ctrlShiftNoRepeat, (uint)Keys.F8);
+        PreviousRegistered = Native.RegisterHotKey(Handle, 4, ctrlShiftNoRepeat, (uint)Keys.F6);
+        NextRegistered = Native.RegisterHotKey(Handle, 5, ctrlShiftNoRepeat, (uint)Keys.F7);
     }
 
     protected override void WndProc(ref Message message)
@@ -3114,6 +3219,8 @@ internal sealed class ShortcutWindow : NativeWindow, IDisposable
             if (message.WParam.ToInt32() == 1) read();
             if (message.WParam.ToInt32() == 2) stop();
             if (message.WParam.ToInt32() == 3) selection();
+            if (message.WParam.ToInt32() == 4) sentence(-1);
+            if (message.WParam.ToInt32() == 5) sentence(1);
             return;
         }
         base.WndProc(ref message);
@@ -3125,6 +3232,8 @@ internal sealed class ShortcutWindow : NativeWindow, IDisposable
         if (ReadRegistered) Native.UnregisterHotKey(Handle, 1);
         if (StopRegistered) Native.UnregisterHotKey(Handle, 2);
         if (SelectionRegistered) Native.UnregisterHotKey(Handle, 3);
+        if (PreviousRegistered) Native.UnregisterHotKey(Handle, 4);
+        if (NextRegistered) Native.UnregisterHotKey(Handle, 5);
         DestroyHandle();
     }
 }
@@ -3299,6 +3408,11 @@ internal static class Native
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out WindowBounds bounds);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(ScreenPoint point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    internal static IntPtr WindowAt(Point point)
+    {
+        return GetAncestor(WindowFromPoint(new ScreenPoint { X = point.X, Y = point.Y }), 2);
+    }
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
 
     internal static bool IsCodexWindow(IntPtr window)

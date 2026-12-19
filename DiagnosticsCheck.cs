@@ -27,11 +27,13 @@ internal static class DiagnosticsCheck
             CheckRealtime(folder);
             CheckHttpSpeech(folder);
             CheckPassages();
+            CheckSentenceNavigation();
             CheckChromePlaybackControls();
             CheckReadTarget();
             CheckOpeningBuffer();
             CheckNarrationText();
             CheckVoiceWarmup();
+            CheckAgentVoices(folder);
             Check(PageReply.FollowDelta(-1800, 800, false) == 0);
             Check(Math.Abs(PageReply.FollowDelta(1800, 800, false) - 440) < .01);
             Check(PageReply.FollowDelta(-200, 800, true) == -200);
@@ -65,6 +67,43 @@ internal static class DiagnosticsCheck
         {
             if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
         }
+    }
+
+    private static void CheckAgentVoices(string folder)
+    {
+        string root = Path.Combine(folder, "speakers");
+        Directory.CreateDirectory(root);
+        string thread = Guid.NewGuid().ToString("D");
+        string primary = Guid.NewGuid().ToString("D");
+        File.WriteAllText(Path.Combine(root, "agent-voices.json"),
+            "[{\"Role\":\"one\",\"Title\":\"First\",\"Voice\":\"blake\",\"Primary\":\"" + primary +
+            "\"},{\"Role\":\"two\",\"Title\":\"Second\",\"Voice\":\"brook\"}]");
+        var voices = new AgentVoices(root, root);
+        Check(voices.NarrationBody("**First**\r\n\r\nSecond met First.") == "Second met First.");
+        Check(voices.NarrationBody(" Second\nFirst\nBody") == "First\nBody");
+        Check(voices.NarrationBody("First spoke.\nSecond") == "First spoke.\nSecond");
+        Check(voices.NarrationBody("**Unknown**\nBody") == "**Unknown**\nBody");
+        Check(voices.NarrationBody("**First**") == "");
+        Check(voices.NarrationBody("Body\nFirst") == "Body\nFirst");
+        Check(voices.NarrationBody("**\U0001F9ED First \U0001F4CB**\n\nFirst spoke.") == "First spoke.");
+        Check(voices.NarrationBody("\u2709\uFE0F **Second** \u2705\r\nBody") == "Body");
+        Check(voices.NarrationBody("\U0001F9E0 First \u26A1\nBody") == "Body");
+        Check(voices.NarrationBody("First?\nBody") == "First?\nBody");
+        Check(voices.NarrationBody("\u2705 Other \u2705\nBody") == "\u2705 Other \u2705\nBody");
+        Check(voices.Resolve(thread, "Second: topic") == "brook");
+        Check(voices.Resolve(thread, "Ask First") == null);
+        Check(voices.Resolve(primary, "Second") == "blake");
+        string binding = Path.Combine(root, thread + ".json");
+        File.WriteAllText(binding, "{\"role\":\"one\"}");
+        Check(voices.Resolve(thread, "Second") == "blake");
+        File.WriteAllText(voices.Setting(voices.Entries[0]), "finn");
+        Check(voices.Resolve(thread, "Second") == "finn");
+        File.WriteAllText(voices.Setting(voices.Entries[0]), "marin");
+        Check(voices.Resolve(thread, "Second") == "blake");
+        File.WriteAllText(binding, "{\"role\":null}");
+        Check(voices.Resolve(thread, "First") == null);
+        foreach (string id in AgentVoices.Speakers)
+            using (var voice = new LocalVoice(root, id)) Check(voice.Id == id);
     }
 
     private static void CheckTileVoices()
@@ -171,6 +210,37 @@ internal static class DiagnosticsCheck
         File.WriteAllText(paceFile, preferred.ToString(System.Globalization.CultureInfo.InvariantCulture));
         Check(ReaderPanel.PlaybackSpeed(ReplyReader.LoadRate(paceFile, false)) == 1.0);
         Check(ReplyReader.LoadRate(paceFile, true) == preferred);
+    }
+
+    private static void CheckSentenceNavigation()
+    {
+        var audio = new SpeechBuffer(2);
+        var pcm = new byte[SpeechAudio.BytesPerSecond * 4];
+        for (int i = 1; i < pcm.Length; i += 2) pcm[i] = 12;
+        Array.Clear(pcm, SpeechAudio.BytesPerSecond * 2, SpeechAudio.BytesPerSecond / 3);
+        audio.IndexPassage("Dr. Lee paid 2.50. Did it clear?", true);
+        audio.Append(pcm);
+        audio.FinishPassage(null);
+        audio.BeginSection(1);
+        audio.IndexPassage("Last sentence!", true);
+        audio.Append(pcm);
+        audio.FinishPassage(null);
+        audio.Finish();
+        double? second = audio.SentenceTarget(.5, 1);
+        Check(second > 2 && second < 2.34);
+        Check(audio.SentenceTarget(0, -1) == null && audio.SentenceTarget(6, 1) == null);
+        using (var player = new PlaybackTransport((text, active) => { },
+            (message, error) => { throw new InvalidOperationException(message, error); }))
+        {
+            player.Start(audio, 2, startPaused: true);
+            foreach (int step in new[] { 1, 1, -1, -1 })
+            {
+                double? next = audio.SentenceTarget(player.ListenerSeconds.Value, step);
+                Check(next.HasValue && player.SeekBuffered(next.Value, true) && player.IsPaused);
+                Check(Math.Abs(player.ListenerSeconds.Value - next.Value) < .001);
+            }
+            Check(player.ListenerSeconds == 0);
+        }
     }
 
     private static void CheckPauseWhilePreparingAudio()

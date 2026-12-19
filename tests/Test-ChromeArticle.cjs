@@ -13,7 +13,7 @@ const localReports = 'Albany Austin Bangor Boston Buffalo Canton Dallas Denver D
     .split(' ').map(city => city + ' confirmed.');
 const sentences = [title, subtitle, opening, 'The report traces each delivery from the port to its destination.',
     'What the numbers show', 'Compare delivery counts before interpreting the chart or drawing conclusions.',
-    'Route Count', 'North 24', 'South 31', 'The original analysis includes the individual delivery dates.',
+    'The original analysis includes the individual delivery dates.',
     'Each regional office checked its records before submitting a final estimate.',
     'The figures explain why several shipments reached customers earlier than expected.', ...localReports];
 
@@ -47,10 +47,10 @@ function fixture(address) {
         '<p id="opening">'+words(opening)+'</p><p>'+words(sentences[3])+'</p>' +
         '<div class="ea-block normal"><p>Sponsored offer from our partner.</p></div>' +
         '<h2>'+words(sentences[4])+'</h2><p>'+words(sentences[5])+'</p>' +
-        '<table><thead><tr><th>'+words('Route')+'</th><th>'+words('Count')+'</th></tr></thead>' +
-        '<tbody><tr><td>'+words('North')+'</td><td>'+words('24')+'</td></tr><tr><td>'+words('South')+'</td><td>'+words('31')+'</td></tr></tbody></table>' +
-        '<p>'+words(sentences[9],['analysis'])+'</p><p hidden>Hidden mobile duplicate.</p>' +
-        '<p>'+words(sentences[10])+'</p><p>'+words(sentences[11])+'</p>' +
+        '<table><thead><tr><th>Route</th><th>Count</th></tr></thead>' +
+        '<tbody><tr><td>North</td><td>24</td></tr><tr><td>South</td><td>31</td></tr></tbody></table>' +
+        '<p>'+words(sentences[6],['analysis'])+'</p><p hidden>Hidden mobile duplicate.</p>' +
+        '<p>'+words(sentences[7])+'</p><p>'+words(sentences[8])+'</p>' +
         localReports.map(report => '<p>'+words(report)+'</p>').join('') +
         '<nav aria-label="References"><a href="/sources">Windows and Chrome test results</a></nav></div>';
     return head + '<div id="main-content"><div class="post">' + intro +
@@ -169,7 +169,7 @@ async function run({page,context,wire,emit,data,installedPath,extension,cdp,id})
     assert.equal((await query('rr.toolbarTarget')).ok,false,'An index of stories must require a selection.');
     assert.equal((await query('rr.capture')).ok,false,'The extension action must also decline an ambiguous feed.');
     assert.ok(!wire.frames.slice(feedCut).some(f => ['read','presence'].includes(f.message.type)));
-    console.log('Existing unselected Every-style article read its headline, deck, prose, inline link and table. Native capture honored an explicit selection, limited the signed-out page to its preview and declined a multi-story feed.');
+    console.log('Existing unselected Every-style article read its headline, deck, prose and inline link while skipping the table. Native capture honored an explicit selection, limited the signed-out page to its preview and declined a multi-story feed.');
 }
 
 module.exports = {url,fixture,run};

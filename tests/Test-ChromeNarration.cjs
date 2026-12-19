@@ -6,10 +6,6 @@ const action = 'Review the full report before Friday.';
 const spokenPause = 'Wait then continue now.';
 const final = 'After the table, retain 2.75 units.';
 const postscript = 'P.S. Please keep the December figures.';
-const ledgerCells = ['Cost center','Allocation','Dispatch','$731.45','Reserve','($1,210.50)','Rate','11.25%',
-    'Billing mailbox','accounts@example.test','Remit to','123 Main Street','Reference','April detail','Net change','$425.00'];
-const ariaCells = ['Project code','Count','Delta','1,892'];
-const basicCells = ['Zone','Units','West','17'];
 
 function testBody(surface) {
     // The report is a presentation table containing both actual narrative and nested tabular data.
@@ -69,13 +65,6 @@ module.exports = async function testNarration({surface, page, worker, send, same
             root.replaceWith(updated);
         }, html);
     }
-    async function readCurrentTarget(description) {
-        const {target} = await send({type:'rr.toolbarTarget'});
-        assert.ok(target,description + ' has a toolbar target.');
-        await pollWorker(worker, ({surface,target}) => globalThis.fixtureBridge.current(surface)?.target === target,
-            {surface,target},description);
-        return readFromToolbar(worker,surface);
-    }
     const previous = await waitTarget(worker, surface);
     await page.locator(surface === 'gmail' ? '[role="main"]' : '[data-scroller]').evaluate(shell => {
         const outer = document.createElement('div');
@@ -87,22 +76,15 @@ module.exports = async function testNarration({surface, page, worker, send, same
     await waitTarget(worker, surface, previous.target);
     await worker.evaluate(() => { globalThis.fixtureBridge.messages.length = 0; });
     const read = await readFromToolbar(worker, surface);
-    const expected = [intro, action, ...ledgerCells, spokenPause, ...ariaCells, ...basicCells, final];
+    const expected = [intro, action, spokenPause, final];
     if (surface === 'gmail') expected.push(postscript);
     sameText(read.text, expected.join(' '));
-    for (const cells of [ledgerCells,ariaCells,basicCells]) {
-        const rows = [];
-        for (let index = 0; index < cells.length; index += 2) rows.push(cells[index] + '\t' + cells[index + 1]);
-        assert.ok(read.text.includes(rows.join('\n')), 'Each short data row must form one narration line, with distinct cell boundaries: ' + cells[0]);
-    }
     const native = message => worker.evaluate(message => globalThis.fixtureBridge.emit(message), message);
     const session = read.session;
     const cues = [
         ['intro', intro, '12/4/2026'], ['intro', intro, '$1,245.60'], ['pauses', spokenPause, 'Wait'],
         ['pauses', spokenPause, 'then'], ['pauses', spokenPause, 'continue'], ['pauses', spokenPause, 'now'],
-        ['after', final, '2.75'], ['ledger-heading','Cost center','center'], ['amount','$731.45','$731.45'],
-        ['loss','($1,210.50)','($1,210.50)'], ['percent','11.25%','11.25%'], ['aria-heading','Project code','code'],
-        ['aria-count','1,892','1,892'], ['plain-cell','West','West']
+        ['after', final, '2.75']
     ];
     if (surface === 'gmail') cues.push(['postscript', postscript, 'December']);
     for (const [id, sentence, word] of cues) {
@@ -121,8 +103,7 @@ module.exports = async function testNarration({surface, page, worker, send, same
     await page.locator('#row-action').evaluate(button => button.addEventListener('click', () => button.dataset.clicked = 'yes'));
     await page.locator('#row-action').click();
     assert.equal(await page.locator('#row-action').getAttribute('data-clicked'),'yes');
-    for (const [index, [id, word, sentence]] of [['pauses','then',spokenPause],['after','retain',final],
-        ['data-cell','Dispatch','Dispatch'],['aria-count','1,892','1,892'],['plain-cell','West','West']].entries()) {
+    for (const [index, [id, word, sentence]] of [['pauses','then',spokenPause],['after','retain',final]].entries()) {
         await point(page,id,word,true);
         let seek;
         try { seek = await waitMessage(worker,'seek',index + 1); }
@@ -146,13 +127,13 @@ module.exports = async function testNarration({surface, page, worker, send, same
             throw Error(surface + ' click on ' + id + '/' + word + ' did not reach the reader: ' + JSON.stringify(diagnostic), {cause:error});
         }
         assert.equal(seek.session,session);
-        assert.equal(seek.offset,read.text.indexOf(sentence), 'Click must seek to its own sentence or cell.');
+        assert.equal(seek.offset,read.text.indexOf(sentence), 'Click must seek to its own sentence.');
     }
     await native({type:'clear',session});
     await page.waitForFunction(() => !CSS.highlights.has('rr-spoken-word'));
 
     const player = page.getByRole('button',{name:'Read from this paragraph'});
-    const omissions = [['punctuation','...'],['row-action','Edit']];
+    const omissions = [['punctuation','...'],['row-action','Edit'],['loss','($1,210.50)'],['aria-count','1,892'],['plain-cell','West']];
     if (surface === 'gmail') omissions.push(['contact','Phone'],['close','Best'],['marked','Signature']);
     for (const [id,word] of omissions) {
         await point(page,'after','After');
@@ -160,15 +141,12 @@ module.exports = async function testNarration({surface, page, worker, send, same
         await point(page,id,word);
         await player.waitFor({state:'hidden',timeout:3000});
     }
-    for (const [index,[id,word,begin]] of [['after','After',final],['aria-count','1,892','1,892'],
-        ['loss','($1,210.50)','($1,210.50)']].entries()) {
-        await point(page,id,word);
-        await player.click({timeout:3000});
-        const hover = await waitMessage(worker,'read',index + 2);
-        sameText(hover.text,read.text);
-        assert.equal(hover.offset,read.text.indexOf(begin),'Hover starts on the intended cell or paragraph.');
-        await native({type:'clear',session:hover.session});
-    }
+    await point(page,'after','After');
+    await player.click({timeout:3000});
+    const hover = await waitMessage(worker,'read',2);
+    sameText(hover.text,read.text);
+    assert.equal(hover.offset,read.text.indexOf(final),'Hover starts on the paragraph following the tables.');
+    await native({type:'clear',session:hover.session});
 
     await page.evaluate(() => {
         const range = new Range();
@@ -178,12 +156,10 @@ module.exports = async function testNarration({surface, page, worker, send, same
         selection.removeAllRanges();
         selection.addRange(range);
     });
-    sameText((await send({type:'rr.capture'})).text, (surface === 'gmail' ? 'Hi Jordan, ' : '') + [intro,action,...ledgerCells].join(' '));
-    for (const [id,cell] of [['data-cell','Dispatch'],['aria-count','1,892'],['plain-cell','West']]) {
+    sameText((await send({type:'rr.capture'})).text, (surface === 'gmail' ? 'Hi Jordan, ' : '') + [intro,action].join(' '));
+    for (const id of ['data-cell','aria-count','plain-cell']) {
         await selectNode(page,'#' + id);
-        const chosen = await send({type:'rr.capture'});
-        assert.ok(chosen?.ok,'A selection confined to a cell is readable.');
-        assert.equal(chosen.text,cell);
+        assert.equal((await send({type:'rr.capture'}))?.ok,false,'A selected cell must stay silent.');
     }
     await page.evaluate(() => {
         const range = new Range();
@@ -193,17 +169,32 @@ module.exports = async function testNarration({surface, page, worker, send, same
         selection.removeAllRanges();
         selection.addRange(range);
     });
-    sameText((await send({type:'rr.capture'})).text,'lta 1,8');
-    const chosenRead = await readCurrentTarget('two partially selected table cells');
-    sameText(chosenRead.text,'lta 1,8');
-    await native({type:'clear',session:chosenRead.session});
+    assert.equal((await send({type:'rr.capture'}))?.ok,false,'Partial cell selections must stay silent.');
     if (surface === 'gmail') {
         for (const [id,exact] of [['contact','Phone: 479-555-0142'],['marked','Signature department']]) {
             await selectNode(page,'#' + id);
             sameText((await send({type:'rr.capture'})).text,exact);
         }
         await page.evaluate(() => getSelection().removeAllRanges());
+        const header = '<div><b>From:</b> Morgan &lt;m@example.test&gt;<br>Sent: Tuesday<br>Date: December 1<br>' +
+            'To: Jordan<br>Cc: Finance<br>Bcc: Admin<br>Reply-To: assistant@example.test<br>Subject: Budget</div>';
+        for (const greeting of ['Jordan,','Hi Jordan,','Good morning, Jordan!','Dear team,','Hello everyone,']) {
+            for (const gap of ['<br>',' ']) {
+                await replaceBody(header + '<p>' + greeting + gap + 'Please check the balance.</p>' +
+                    '<p>From: A previous sender<br>To: Another person<br>Subject: History</p><p>Obsolete figures.</p>');
+                sameText((await send({type:'rr.capture'})).text,'Please check the balance.');
+            }
+        }
         for (const [html, expected] of [
+            ['<div>To: Someone</div><div>Hi team!</div><div>Keep this sentence.</div>', 'Keep this sentence.'],
+            ['<p>Date: Friday</p><p>Time: noon</p>', 'Date: Friday Time: noon'],
+            ['<p>Security: Please bring your ID.</p>', 'Security: Please bring your ID.'],
+            ['<p>Review <a href="#detail">the budget</a> today.</p><p><a href="#booking">Reserve your seat</a></p>' +
+                '<div><a href="#visit">https://example.test/?tracking=123</a></div><div>Facebook | Instagram</div>' +
+                '<p>Legal Disclaimer: Private information.</p><p>Further fine print.</p>',
+                'Review the budget today. Reserve your seat'],
+            ['<p>Please sign.</p><p>Regards,</p><p>Alex</p><p>https://example.test</p>' +
+                '<p>This email is confidential.</p><p>Notify the sender.</p>', 'Please sign.'],
             ['<p>Good morning, Jordan!</p><p>Please verify Friday.</p><div>Thanks!</div>' +
                 '<div>Alex Reed, CPA</div><div>Example Group | example.test</div><div>t 555-010-5555</div>' +
                 '<p>†This is a disclosure.</p><p>*Services provided by Example.</p><p>Additional fine print.</p>',
@@ -250,20 +241,17 @@ module.exports = async function testNarration({surface, page, worker, send, same
             '<div role="row"><span role="gridcell">Operations Director</span><span role="gridcell">contact@example.test</span></div></div>';
     await replaceBody(standaloneData +
         '<p>... …</p>' + (surface === 'gmail' ? '<div class="gmail_signature">Sender signature</div>' : ''));
-    const standaloneRead = await readCurrentTarget('standalone table toolbar');
-    sameText(standaloneRead.text,'Quantity Amount 48 12.45 Operations Director contact@example.test');
-    await native({type:'clear',session:standaloneRead.session});
+    assert.equal((await send({type:'rr.capture'}))?.ok,false,'Table-only content must stay silent.');
     if (surface === 'jira') {
         await replaceBody('<table><thead><tr><th><span role="heading">Description</span></th></tr></thead><tbody><tr><td>None</td></tr></tbody></table>');
-        sameText((await send({type:'rr.capture'})).text,'Description None');
+        assert.equal((await send({type:'rr.capture'}))?.ok,false);
         await replaceBody('<div role="table"><div role="row"><span role="cell">None</span></div></div>');
-        assert.equal((await send({type:'rr.capture'})).text,'None');
+        assert.equal((await send({type:'rr.capture'}))?.ok,false);
         await replaceBody('<p>Add a description...</p>');
         assert.equal((await send({type:'rr.capture'}))?.ok,false);
     }
     await replaceBody('<p>... …</p><button>More options</button>');
     assert.equal((await send({type:'rr.capture'}))?.ok,false,'An entirely omitted passage cannot start a read.');
-    console.log(surface + ': toolbar read prose and all ' + (ledgerCells.length + ariaCells.length + basicCells.length) +
-        ' visible table cells in row order, plus a standalone table. Hidden content, controls and punctuation stayed silent. ' +
-        cues.length + ' exact source ranges, three paragraph/cell hover starts, five sentence/cell seeks and explicit cell selections passed.');
+    console.log(surface + ': table data, selections and controls stayed silent. ' + cues.length +
+        ' exact prose ranges, paragraph hover and sentence seeks passed.');
 };

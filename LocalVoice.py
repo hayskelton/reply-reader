@@ -9,13 +9,19 @@ import numpy as np
 
 
 # Speaker, pitch ratio, synthesis speed, low-frequency boost, gain, pause in ms.
-# Playback speed remains independent. These settings use only local Piper weights.
+# Playback speed remains independent. These settings use local weights.
 PROFILES = {
     "piper": ("lessac", 1., 1., 0., 1., 0),
     "willow": ("lessac", 1.045, .90, .06, .80, 290),
     "hazel": ("hfc_female", .92, 1., .24, 1.40, 180),
     "ivy": ("amy", 1.02, 1.08, .30, .85, 125),
 }
+
+
+# Local menu labels for selected LibriTTS-R speaker indices.
+SPEAKERS = dict(amber=0, brook=1, dawn=4, jade=9, rose=10, pearl=17,
+                blake=3, dean=5, finn=6, glen=8, kent=16, wade=19)
+PROFILES.update({name: ("libritts_r", 1., .96, 0., 1., 120) for name in SPEAKERS})
 
 
 def load(profile="piper"):
@@ -31,7 +37,7 @@ def load(profile="piper"):
 
 
 def render(engine, text, profile="piper"):
-    audio = engine.generate(text, sid=0, speed=PROFILES[profile][2])
+    audio = engine.generate(text, sid=SPEAKERS.get(profile, 0), speed=PROFILES[profile][2])
     return finish(np.asarray(audio.samples, dtype=np.float32), audio.sample_rate, text, profile)
 
 
@@ -101,7 +107,7 @@ def _runtime_directory():
 _runtime_handle = None
 
 
-def load_timed():
+def load_timed(profile="hazel"):
     global _runtime_handle
     if _runtime_handle is None:
         try:
@@ -116,7 +122,7 @@ def load_timed():
     from piper_tts import PiperConfig, PiperVoice
     from piper_tts.patch_voice_with_alignment import add_alignment_output
 
-    stem = "en_US-hfc_female-medium"
+    stem = f"en_US-{PROFILES[profile][0]}-medium"
     folder = Path("vits-piper-" + stem)
     with (folder / (stem + ".onnx.json")).open(encoding="utf8") as stream:
         config = PiperConfig.from_dict(json.load(stream))
@@ -220,13 +226,16 @@ def spoken_input(text):
     return re.sub(r"\[{2,}|\]{2,}", lambda match: match[0][0], text)
 
 
-def timed_audio(engine, text):
+def timed_audio(engine, text, profile="hazel"):
     from piper_tts import SynthesisConfig
 
-    _, pitch, speed, *_ = PROFILES["hazel"]
+    _, pitch, speed, *_ = PROFILES[profile]
     text = spoken_input(text)
     parts, symbols, samples = [], [], [0]
-    config = SynthesisConfig(normalize_audio=False, length_scale=1.0 / speed)
+    # All agent voices share a session. Select the requested speaker on every
+    # clip, including the first one after a switch between conversations.
+    config = SynthesisConfig(speaker_id=SPEAKERS.get(profile), normalize_audio=False,
+                             length_scale=1.0 / speed)
     for chunk in engine.synthesize(text, config, include_alignments=True):
         parts.append(chunk.audio_float_array)
         for item in chunk.phoneme_alignments or ():
@@ -234,7 +243,7 @@ def timed_audio(engine, text):
             samples.append(samples[-1] + int(item.num_samples))
     raw = np.concatenate(parts)
     rate = engine.config.sample_rate
-    pcm = finish(raw, rate, text, "hazel")
+    pcm = finish(raw, rate, text, profile)
     marks = []
     if samples[-1] == len(raw):
         try:
@@ -249,8 +258,9 @@ def serve():
     with os.fdopen(os.dup(1), "wb") as out:
         os.dup2(2, 1)
         profile = sys.argv[-1]
-        timed = profile == "hazel" and "--timed" in sys.argv
-        engine = load_timed() if timed else load(profile)
+        multi = profile in SPEAKERS
+        timed = (profile == "hazel" or multi) and "--timed" in sys.argv
+        engine = load_timed(profile) if timed else load(profile)
         stream = sys.stdin.buffer
         while header := stream.read(4):
             length, = struct.unpack("<I", header)
@@ -260,8 +270,12 @@ def serve():
             if len(data) != length:
                 return
             text = data.decode("utf-8")
+            if multi:
+                profile, _, text = text.partition("\n")
+                if profile not in SPEAKERS or not text:
+                    raise ValueError("Invalid speaker request")
             if timed:
-                pcm, marks = timed_audio(engine, text)
+                pcm, marks = timed_audio(engine, text, profile)
             else:
                 pcm = render(engine, text, profile)
             out.write(struct.pack("<I", len(pcm)))

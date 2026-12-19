@@ -3,7 +3,8 @@ import runpy
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 with patch.dict(sys.modules, numpy=object()):
     worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "LocalVoice.py"))
@@ -23,6 +24,22 @@ def timing(script, phones, sounds, scale=1):
 
 
 class HazelTiming(unittest.TestCase):
+    def test_shared_model_selects_the_requested_speaker_for_each_clip(self):
+        timed = worker["timed_audio"]
+        engine = Mock()
+        engine.config.sample_rate = 24000
+        engine.synthesize.return_value = [SimpleNamespace(
+            audio_float_array=[0], phoneme_alignments=[SimpleNamespace(phoneme="a", num_samples=1)])]
+        finish = Mock(return_value=b"pcm")
+        with patch.dict(sys.modules, piper_tts=SimpleNamespace(SynthesisConfig=SimpleNamespace)), \
+             patch.dict(timed.__globals__, np=SimpleNamespace(concatenate=lambda parts: parts[0]), finish=finish):
+            for profile, speaker in [("kent", 16), ("blake", 3), ("dean", 5), ("kent", 16)]:
+                self.assertEqual(timed(engine, "A", profile), (b"pcm", [(0, 1, 0, 1)]))
+                config = engine.synthesize.call_args.args[1]
+                self.assertEqual(config.speaker_id, speaker)
+                self.assertEqual(config.length_scale, 1 / .96)
+                finish.assert_called_with([0], 24000, "A", profile)
+
     def test_joined_words_and_pitch(self):
         self.assertEqual(timing("in the", {"in": "in", "the": "dh"}, "^indh$", 1.2),
                          [(0, 1, 120, 360), (1, 2, 360, 600)])

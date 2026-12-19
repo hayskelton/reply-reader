@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Media;
@@ -193,6 +194,76 @@ internal sealed class SpeechBuffer
     internal SpeechBuffer(int sectionCount = 1)
     {
         sectionOffsets = new int[sectionCount];
+    }
+
+    // UI thread only. Keep exact offsets for synthesized clips. Within a
+    // multi-sentence response, use recognized words and the pauses in the PCM.
+    private readonly List<double> starts = new List<double>();
+    private double passageStart;
+    private string passageText;
+
+    internal void IndexPassage(string text, bool startsSentence)
+    {
+        passageStart = BufferedSeconds;
+        passageText = text;
+        if (startsSentence && (starts.Count == 0 || starts[starts.Count - 1] < passageStart))
+            starts.Add(passageStart);
+    }
+
+    internal void FinishPassage(FollowAlong timing)
+    {
+        double end = BufferedSeconds;
+        string text = passageText;
+        passageText = null;
+        if (text == null || end <= passageStart) return;
+        double previous = passageStart;
+        foreach (int split in ReadingSections.SentenceBreaks(text))
+        {
+            string rest = text.Substring(split).TrimStart();
+            if (!NarrationText.HasWords(rest)) break;
+            double expected = passageStart + (end - passageStart) * split / text.Length;
+            double? matched = timing == null ? null : timing.SentenceOnset(rest, previous, end, expected);
+            double onset = matched ?? PauseNear(previous, end, expected);
+            if (onset <= previous || onset >= end) continue;
+            starts.Add(onset);
+            previous = onset;
+        }
+    }
+
+    private double PauseNear(double previous, double end, double expected)
+    {
+        // Score contiguous quiet 10 ms frames, favoring the nearest natural
+        // break over a cut inside speech when recognition is unavailable.
+        const int frame = SpeechAudio.BytesPerSecond / 100;
+        double best = expected, score = double.MinValue;
+        int first = (int)(Math.Max(previous + .12, expected - 2.5) * 100);
+        int last = (int)(Math.Min(end - .1, expected + 2.5) * 100);
+        lock (audio)
+        {
+            var pcm = audio.GetBuffer();
+            int quiet = 0;
+            for (int f = first; f < last; f++)
+            {
+                long energy = 0;
+                for (int i = f * frame; i < (f + 1) * frame; i += 8)
+                    energy += Math.Abs((int)BitConverter.ToInt16(pcm, i));
+                quiet = energy < 140 * (frame / 8) ? quiet + 1 : 0;
+                if (quiet < 4) continue;
+                double at = (f + 1 - Math.Min(5, quiet / 2)) / 100.0;
+                double value = Math.Min(quiet, 50) - 12 * Math.Abs(at - expected);
+                if (value > score) { score = value; best = at; }
+            }
+        }
+        return best;
+    }
+
+    internal double? SentenceTarget(double position, int step)
+    {
+        int current = starts.BinarySearch(position + 1.0 / SpeechAudio.SampleRate);
+        if (current < 0) current = ~current - 1;
+        int target = current + step;
+        if (target < 0 || target >= starts.Count || starts[target] >= BufferedSeconds) return null;
+        return starts[target];
     }
 
     internal int SectionCount { get { return sectionOffsets.Length; } }

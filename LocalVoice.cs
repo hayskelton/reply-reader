@@ -18,7 +18,9 @@ internal sealed class LocalVoice : IDisposable
 
     private bool TimingAvailable()
     {
-        if (Id != "hazel" || timingFailed || !File.Exists(TimedPython)) return false;
+        if ((Id != "hazel" && model != "libritts_r") || timingFailed || !File.Exists(TimedPython)) return false;
+        if (model == "libritts_r" && !File.Exists(Path.Combine(folder,
+            "vits-piper-en_US-libritts_r-medium", "en_US-libritts_r-medium.onnx.json"))) return false;
         try { return File.ReadAllText(Path.Combine(TimingFolder, "ready.txt")).Trim() == "1"; }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
@@ -40,7 +42,17 @@ internal sealed class LocalVoice : IDisposable
         }
     }
 
-    internal readonly string Id;
+    internal string Id { get; private set; }
+    internal void SwitchSpeaker(string id)
+    {
+        if (model != "libritts_r" || Array.IndexOf(AgentVoices.Speakers, id) < 0)
+            throw new ArgumentException("Unknown local speaker");
+        if (Id == id) return;
+        openingClip = null;
+        openingText = null;
+        Id = id;
+    }
+    internal string Label { get { return char.ToUpperInvariant(Id[0]) + Id.Substring(1); } }
     private readonly string model;
 
     internal LocalVoice(string folder, string id = "piper")
@@ -52,7 +64,10 @@ internal sealed class LocalVoice : IDisposable
             case "hazel": model = "hfc_female"; break;
             case "ivy": model = "amy"; break;
             case "willow": model = "lessac"; break;
-            default: id = "piper"; model = "lessac"; break;
+            default:
+                if (Array.IndexOf(AgentVoices.Speakers, id) >= 0) model = "libritts_r";
+                else { id = "piper"; model = "lessac"; }
+                break;
         }
         Id = id;
     }
@@ -250,7 +265,8 @@ internal sealed class LocalVoice : IDisposable
 
     internal async Task<FollowAlong.LocalClip> GenerateCoreAsync(string text, CancellationToken token, bool priming)
     {
-        byte[] input = Encoding.UTF8.GetBytes(text);
+        // Capture the speaker before queueing. The loaded model serves every agent.
+        byte[] input = Encoding.UTF8.GetBytes(model == "libritts_r" ? Id + "\n" + text : text);
         if (input.Length == 0 || input.Length > 65536) throw new InvalidDataException();
         await gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -261,7 +277,8 @@ internal sealed class LocalVoice : IDisposable
                 {
                     if (!timedWorker || timingFailed || disposed || token.IsCancellationRequested) throw;
                     timingFailed = true;
-                    EventLog.Write("hazel_alignment_fallback", "error", error.GetType().Name);
+                    EventLog.Write(model == "libritts_r" ? "agent_alignment_fallback" : "hazel_alignment_fallback",
+                        "error", error.GetType().Name);
                     return Exchange(input, text, token, priming);
                 }
             }, token).ConfigureAwait(false);
@@ -284,13 +301,25 @@ internal sealed partial class ReplyReader
     private static string VoiceSetting { get { return Path.Combine(SettingsFolder, "voice.txt"); } }
     private static string Models { get { return Path.Combine(SettingsFolder, "voices"); } }
     private LocalVoice local;
+    private readonly AgentVoices agents = AgentVoices.Current.Value;
+    private LocalVoice cachedSpeaker, readingSpeaker;
+    private LocalVoice ActiveVoice { get { return readingSpeaker ?? local; } }
+    private LocalVoice SpeakerFor(ReplyLookupResult result)
+    {
+        if (result.Target == null || result.Target.IsClaudeCode) return null;
+        string id = agents.Resolve(result.Page == null ? null : result.Page.CodexThreadId, result.Target.Title);
+        if (id == null || id == "default") return null;
+        if (cachedSpeaker == null) cachedSpeaker = new LocalVoice(Models, id);
+        else cachedSpeaker.SwitchSpeaker(id);
+        return cachedSpeaker;
+    }
     private string nextVoice;
     private const string ProviderSlot = "marin";
     private string VoiceSlot { get { return local == null ? ProviderSlot : local.Id; } }
     private string VoiceId { get { return local == null ? speech.Voice : local.Id; } }
     internal static string VoiceName(string id) { return char.ToUpperInvariant(id[0]) + id.Substring(1); }
     private string VoiceLabel { get { return VoiceName(VoiceId); } }
-    private string DisplayActivity { get { return activity == SpeechAudio.Playing ? "Reading with " + VoiceLabel : activity; } }
+    private string DisplayActivity { get { return activity == SpeechAudio.Playing ? "Reading with " + (readingSpeaker == null ? VoiceLabel : readingSpeaker.Label) : activity; } }
 
     private void BeginVoice()
     {
@@ -318,6 +347,34 @@ internal sealed partial class ReplyReader
     {
         AddVoiceChoices(owner, index, () => nextVoice ?? VoiceSlot, () => reading,
             id => new LocalVoice(Models, id).Installed, SelectVoice, speech.Voice, speech.UsesRealtime);
+        if (agents.Entries.Length == 0) return;
+        var menu = new ToolStripMenuItem("Voice by agent");
+        owner.Items.Insert(index + 1, menu);
+        foreach (var item in agents.Entries)
+        {
+            var row = new ToolStripMenuItem(item.Title);
+            menu.DropDownItems.Add(row);
+            row.DropDownOpening += (s, e) => {
+                while (row.DropDownItems.Count > 0) row.DropDownItems[0].Dispose();
+                var choices = new System.Collections.Generic.List<string>(AgentVoices.Speakers);
+                choices.Insert(0, "default");
+                string chosen = agents.Choice(item);
+                foreach (string id in choices)
+                {
+                    var option = new ToolStripMenuItem(id == "default" ? "Use main voice" :
+                        char.ToUpperInvariant(id[0]) + id.Substring(1) + " · local");
+                    option.Checked = id == chosen;
+                    option.Enabled = id == "default" || new LocalVoice(Models, id).Installed;
+                    option.Click += (sender, args) => {
+                        try { File.WriteAllText(agents.Setting(item), id); }
+                        catch (IOException) { Tell("Could not save the agent voice.", true); }
+                        catch (UnauthorizedAccessException) { Tell("Could not save the agent voice.", true); }
+                    };
+                    row.DropDownItems.Add(option);
+                }
+            };
+            row.DropDownItems.Add("Choose voice");
+        }
     }
 
     private static string VoiceCaption(string id, string providerVoice, bool usesRealtime)

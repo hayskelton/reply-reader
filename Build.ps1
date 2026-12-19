@@ -16,6 +16,7 @@ $activeReplySource = Join-Path $PSScriptRoot 'ActiveReply.cs'
 $claudeReplySource = Join-Path $PSScriptRoot 'ClaudeCodeReply.cs'
 $openAiSource = Join-Path $PSScriptRoot 'OpenAiSpeech.cs'
 $localSource = Join-Path $PSScriptRoot 'LocalVoice.cs'
+$agentSource = Join-Path $PSScriptRoot 'AgentVoices.cs'
 $localWorker = Join-Path $PSScriptRoot 'LocalVoice.py'
 $panelSource = Join-Path $PSScriptRoot 'ReaderPanel.cs'
 $tileSource = Join-Path $PSScriptRoot 'ReaderTile.cs'
@@ -24,7 +25,7 @@ $desktopTransportSource = Join-Path $PSScriptRoot 'DesktopTransport.cs'
 $waveOutputSource = Join-Path $PSScriptRoot 'WaveOutput.cs'
 $sectionsSource = @('ReadingSections.cs','NarrationText.cs','NarrationLinks.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $followAlongSource = Join-Path $PSScriptRoot 'FollowAlong.cs'
-$pageHighlightSource = Join-Path $PSScriptRoot 'PageHighlight.cs'
+$pageHighlightSource = @('PageHighlight.cs', 'ParagraphPlay.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $pageSamplesSource = Join-Path $PSScriptRoot 'PageSamples.cs'
 $pageSampleCheckSource = Join-Path $PSScriptRoot 'PageSampleCheck.cs'
 $readRunSource = Join-Path $PSScriptRoot 'ReadRun.cs'
@@ -41,7 +42,7 @@ $icon = Join-Path $PSScriptRoot 'Reader.ico'
 $output = $OutputPath
 & (Join-Path $framework 'csc.exe') /nologo /target:winexe /optimize+ /warnaserror+ `
     "/out:$output" "/win32icon:$icon" "/resource:$icon,ReplyReader.Icon" "/reference:$($speech[0].FullName)" `
-    $localSource "/resource:$localWorker,ReplyReader.LocalVoice" "/reference:$framework/WPF/UIAutomationClient.dll" `
+    $localSource $agentSource "/resource:$localWorker,ReplyReader.LocalVoice" "/reference:$framework/WPF/UIAutomationClient.dll" `
     "/reference:$framework/WPF/UIAutomationTypes.dll" `
     "/reference:$($winmd.FullName)" "/reference:$framework/System.Runtime.WindowsRuntime.dll" `
     "/reference:$framework/System.Runtime.dll" @screenshotSources @chromeSources $desktopTransportSource `

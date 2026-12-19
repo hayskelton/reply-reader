@@ -88,8 +88,16 @@ internal sealed partial class PageReply
             });
     }
 
+    // At 2x a short word can finish before a normal speculative retry. Give
+    // the active cue and its immediate successor another chance in time, while
+    // keeping the full cooldown on distant, often offscreen predictions.
+    internal static bool RetryDue(long elapsed, bool current, bool upcoming)
+    {
+        return elapsed >= (current ? 40 : upcoming ? 100 : 350);
+    }
+
     internal Layout Track(Layout previous, Prediction[] plan, Func<bool> active, int budget,
-        Dictionary<int, long> retryAfter)
+        Dictionary<int, long> lastMiss)
     {
         if (!active() || body == null || previous.Words != words) return null;
         Layout next = previous;
@@ -98,23 +106,24 @@ internal sealed partial class PageReply
         int attempts = 0;
         int first = plan.Length == 0 ? -1 :
             previous.Resolve(plan[0].Section, plan[0].Cue.Context, plan[0].Cue.Ordinal);
+        int second = plan.Length < 2 ? -1 :
+            previous.Resolve(plan[1].Section, plan[1].Cue.Context, plan[1].Cue.Ordinal);
         foreach (int i in previous.Priorities(plan))
         {
             if (!timeLeft() || attempts >= 12) break;
-            long after;
-            if (retryAfter.TryGetValue(i, out after) &&
-                retry.ElapsedMilliseconds < after - (i == first ? 260 : 0)) continue;
+            long missed;
+            if (lastMiss.TryGetValue(i, out missed) &&
+                !RetryDue(retry.ElapsedMilliseconds - missed, i == first, i == second)) continue;
             attempts++;
             var token = words.FigureAt(i) ?? words.At(i);
             var range = RangeAt(token);
             var area = VisibleBounds(ReadBounds(range), previous.View);
             if (area.Length == 0 || !area.All(box => previous.Lines.Any(row => row.IntersectsWith(box))))
             {
-                // A predicted word may reach the viewport before a long
-                // provider backoff expires. Retry the speaking word sooner.
-                retryAfter[i] = retry.ElapsedMilliseconds + 350;
+                lastMiss[i] = retry.ElapsedMilliseconds;
                 continue;
             }
+            lastMiss.Remove(i);
             lastResolvedRange = range;
             lastResolvedOffset = token.Index;
             if (next == previous) next = previous.Fork();

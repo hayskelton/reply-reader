@@ -69,6 +69,11 @@ internal static class ClaudeLookupCheck
                     ExpectReplyAndHighlights(Read(read, documents["Projects scrolled"], host.Handle), ScrolledReply));
                 failures += Check("Claude Code Projects reply requires its own completed toolbar", () =>
                     ExpectRejected(Read(read, documents["Projects no own toolbar"], host.Handle)));
+                failures += Check("A completed table-only Project reply prevents fallback to older prose", () => {
+                    var silent = Read(read, documents["Projects table only"], host.Handle);
+                    if (Field(silent, "Failure").ToString() != "NoReadableText" || Field(silent, "Text") != null)
+                        throw new InvalidOperationException("A table-only message must stay silent.");
+                });
                 failures += Check("Claude Code Projects reads an earlier answer after a divider while Claude works", () =>
                     ExpectEarlierReply(Read(read, documents["Projects still working"], host.Handle), InlineReply));
                 failures += Check("Claude Code Projects finds the earlier answer before a new user turn", () =>
@@ -103,7 +108,7 @@ internal static class ClaudeLookupCheck
                     CheckSelectedLink(reader, Read(read, documents["Selected link"], host.Handle), documents["Selected link"]));
                 failures += Check("Codex file-chip citations and line badges preserve later offsets", () =>
                     CheckLinkedFile(reader, documents["Linked file"]));
-                failures += Check("Visible headers, links, offscreen cells and neighboring prose are read in order", () =>
+                failures += Check("Table headers, links and offscreen cells stay silent between paragraphs", () =>
                     CheckSemanticTables(Read(read, documents["Semantic tables"], host.Handle)));
                 failures += Check("Table ranges preserve neighboring prose, clipped selections and UTF-16 offsets", () =>
                     CheckTableRanges(reader, documents["Table boundaries"]));
@@ -144,6 +149,7 @@ internal static class ClaudeLookupCheck
                 CodexFeed(SavedParagraph.Replace("harbor before", "harbor toolbar before"))) },
             { "Codex split", Node(ControlType.Document, "Codex split").Add(
                 CodexFeed("Parent answer."),
+                Node(ControlType.Document, "Embedded document").Add(Node(ControlType.Group, "Embedded content")),
                 new ClaudeFixtureNode(ControlType.Pane, "Custom tab title") { AutomationId = "app-shell-tab-panel-app-shell-tab:8" }
                     .Add(CodexFeed("Side answer."), Node(ControlType.Edit, "Side composer")),
                 new ClaudeFixtureNode(ControlType.Pane, "Empty side tab") { AutomationId = "app-shell-tab-panel-app-shell-tab:9" }
@@ -183,6 +189,10 @@ internal static class ClaudeLookupCheck
             { "Projects no own toolbar", Document("Projects no own toolbar", Archive(), User(),
                 ProjectAssistant("Message 3", null, true, Paragraph("A partial reply."),
                     Widget(Actions(canReadAloud: false)))) },
+            { "Projects table only", Document("Projects table only", Archive(), User(),
+                ProjectAssistant("Message 3", Actions(canReadAloud: false), Paragraph(InlineReply)),
+                ProjectAssistant("Message 4", Actions(canReadAloud: false),
+                    Group(Node(ControlType.Table).Add(Paragraph("Only cell"))))) },
             { "Projects still working", Document("Projects still working", Archive(), User(),
                 ProjectAssistant("Message 3", Actions(canReadAloud: false), true, Paragraph(InlineReply)),
                 ProjectAssistant("Claude is still working", null, Paragraph("An unfinished reply."), Status())) },
@@ -306,8 +316,19 @@ internal static class ClaudeLookupCheck
         var type = reader.GetType("CodexChatPane", true);
         var feeds = (AutomationElement[])type.GetMethod("Conversations", Static).Invoke(null, new object[] { document });
         if (feeds.Length != 2) throw new Exception("Expected two mounted transcripts");
-        Func<string, object> scopeFor = name => type.GetMethod("Resolve", Static).Invoke(null, new object[] {
-            document, feeds, document.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, name)) });
+        Func<string, object> scopeFor = name => {
+            object[] capture = { document, feeds, document.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.NameProperty, name)), null };
+            var scope = type.GetMethod("Resolve", Static).Invoke(null, capture);
+            if (scope == null || !Equals(capture[3], Field(scope, "Feed") ?? Field(scope, "Panel")))
+                throw new Exception("Captured identity does not belong to the focused pane.");
+            return scope;
+        };
+        var nested = document.FindFirst(TreeScope.Descendants, new PropertyCondition(
+            AutomationElement.NameProperty, "Embedded content"));
+        object[] main = { document, new[] { feeds[0], nested }, feeds[0], null };
+        if (nested == null || type.GetMethod("Resolve", Static).Invoke(null, main) != null ||
+            !Equals(main[3], feeds[0])) throw new Exception("Nested document confused the main conversation identity.");
         foreach (var example in new[] { new[] { "Parent answer.", "Parent answer." }, new[] { "Side composer", "Side answer." },
             new[] { "Side answer.", "Side answer." } })
         {
@@ -529,21 +550,23 @@ internal static class ClaudeLookupCheck
             throw new InvalidOperationException("A provider's surrounding range erased unrelated prose.");
         var body = text.DocumentRange;
         body.MoveEndpointByRange(TextPatternRangeEndpoint.End, group, TextPatternRangeEndpoint.Start);
-        string expected = FirstCell + "\n" + FirstCell + "\n" + LastCell + "\n" + LastCell + "\n";
+        string maskedFirst = "  \t  ";
+        string maskedLast = "  \t     ";
+        string expected = FirstCell + "\n" + maskedFirst + "\n" + maskedLast + "\n" + LastCell + "\n";
         if (mask(document, body) != expected)
             throw new InvalidOperationException("Repeated cell text, a tab or a surrogate pair shifted the page offsets.");
 
         var lastCell = named("Last cell");
         var cell = text.RangeFromChild(lastCell);
         body.MoveEndpointByRange(TextPatternRangeEndpoint.Start, cell, TextPatternRangeEndpoint.Start);
-        if (mask(document, body) != LastCell + "\n" + LastCell + "\n" || mask(lastCell, cell) != LastCell + "\n")
-            throw new InvalidOperationException("A selection overlapping or starting inside the table lost cell text.");
+        if (mask(document, body) != maskedLast + "\n" + LastCell + "\n" || mask(lastCell, cell) != maskedLast + "\n")
+            throw new InvalidOperationException("A selection overlapping or starting inside the table failed to mask cell text.");
         var selected = Require(reader.GetType("SelectedText").GetMethod("ReadRanges", Static), "Codex text selection lookup");
         foreach (var provider in new[] { document, lastCell })
         {
             object[] args = { provider, null, false, null };
-            if ((string)selected.Invoke(null, args) != LastCell || args[1] == null)
-                throw new InvalidOperationException("The Codex selection entry point lost the selected table cell.");
+            if ((string)selected.Invoke(null, args) != "\uFFFC" || args[1] == null)
+                throw new InvalidOperationException("The Codex selection entry point did not suppress a cell-only selection.");
         }
     }
 
@@ -551,7 +574,7 @@ internal static class ClaudeLookupCheck
     {
         if (Field(result, "Failure").ToString() != "None") throw new InvalidOperationException("The table reply did not resolve.");
         var sections = ((IEnumerable<string>)Field(result, "Sections")).ToArray();
-        string expected = JiraProse + " Quarter Total Budget detail Q1 42 Q2 63 " + InlineDetail;
+        string expected = JiraProse + " " + InlineDetail;
         string spoken = System.Text.RegularExpressions.Regex.Replace(string.Join(" ", sections), @"\s+", " ").Trim();
         if (spoken != expected) throw new InvalidOperationException("Unexpected synthetic narration: " + spoken);
         var page = Require(Field(result, "Page"), "table reply page");
@@ -561,10 +584,12 @@ internal static class ClaudeLookupCheck
         string indexed = (string)Field(Field(page, "words"), "text");
         if (indexed.Length != rendered.Length || indexed.Contains("Copy table") || indexed.Contains("Hidden screen reader") ||
             indexed.Contains("Invisible period")) throw new InvalidOperationException("Hidden/control ranges leaked into highlights.");
-        foreach (string word in new[] { "Quarter", "Total", "Budget", "detail", "Q1", "42", "Q2", "63", InlineDetail })
+        foreach (string word in new[] { "Quarter", "Total", "Budget", "Q1", "42", "Q2", "63" })
+            if (indexed.Contains(word)) throw new InvalidOperationException("Indexed a silent table cell " + word);
+        foreach (string word in new[] { JiraProse, InlineDetail })
             if (indexed.IndexOf(word, StringComparison.Ordinal) < 0 ||
                 indexed.IndexOf(word, StringComparison.Ordinal) != rendered.IndexOf(word, StringComparison.Ordinal))
-                throw new InvalidOperationException("A visible table/prose offset changed for " + word);
+                throw new InvalidOperationException("A visible prose offset changed for " + word);
     }
 
     private static ClaudeFixtureNode Author(string label)

@@ -397,6 +397,8 @@ internal sealed class ReplyTracker : IDisposable
                 if (live == null || !live.Playing || live.Epoch != request.Epoch || !active()) return;
                 if (ScrollOrRecover(live, published)) wait = 0;
                 else if (updated.Priorities(live == current ? plan : Plan(live)).Any(i => !retries.ContainsKey(i))) wait = 0;
+                else if (live.Cue.Context != null && !live.Cue.BetweenWords &&
+                    retries.ContainsKey(updated.Resolve(live.Section, live.Cue.Context, live.Cue.Ordinal))) wait = 32;
                 else if (plan.Length > 0 || updated.SpanIndex >= updated.Spans.Length) wait = 64;
             }
         }
@@ -489,7 +491,7 @@ internal sealed class ReplyTracker : IDisposable
             !retries.ContainsKey(index) || !map.Sections[current.Section].HasWords || !active() ||
             (view.Ocr != null && view.Ocr.Locate(current.Section, current.Cue.Context).HasWord)) return false;
         nextRecovery = clock.ElapsedMilliseconds + 450;
-        var result = page.LocateForTracking(current.Section, current.Cue.Context, () => {
+        var result = page.LocateForTracking(current.Section, current.Cue, () => {
             var live = latest;
             return live != null && current.Cue.IsSameWord(live.Cue) && active();
         });

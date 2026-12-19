@@ -44,9 +44,8 @@ internal sealed class ChatTarget
         string title = document.Current.Name;
         if (string.IsNullOrWhiteSpace(title)) return null;
         var conversations = CodexChatPane.Conversations(document);
-        var scope = CodexChatPane.Resolve(document, conversations, AutomationElement.FocusedElement);
-        var identity = scope != null ? scope.Feed ?? scope.Panel ?? document :
-            conversations.Length == 1 ? conversations[0] : document;
+        AutomationElement identity;
+        var scope = CodexChatPane.Resolve(document, conversations, AutomationElement.FocusedElement, out identity);
         var id = identity.GetRuntimeId();
         if (id == null || id.Length == 0 || document.Current.Name != title || !Native.CanReadWindow(window)) return null;
         return new ChatTarget(window, scope != null && scope.IsSide ? "Side chat · " + title : title, id, codexPane: scope,
@@ -108,32 +107,44 @@ internal sealed class CodexChatPane
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
             new PropertyCondition(AutomationElement.NameProperty, "Conversation"),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false)))
-            .Cast<AutomationElement>().Where(e => !ActiveReply.HasDocumentParent(e, document)).ToArray();
+            .Cast<AutomationElement>().ToArray();
     }
 
     private static bool PanelFor(AutomationElement element, AutomationElement document, out AutomationElement panel)
     {
         panel = null;
-        for (var node = element; node != null; node = TreeWalker.RawViewWalker.GetParent(node))
+        // Fetch both properties in the parent navigation call. Never keep a
+        // cached ancestor across captures, even in a chat with the same title.
+        var properties = new CacheRequest();
+        properties.Add(AutomationElement.ControlTypeProperty);
+        properties.Add(AutomationElement.AutomationIdProperty);
+        for (var node = element; node != null; node = TreeWalker.RawViewWalker.GetParent(node, properties))
         {
             if (node.Equals(document)) return true;
-            if (node.Current.ControlType == ControlType.Document) return false;
-            if (panel == null && (node.Current.AutomationId ?? "").StartsWith("app-shell-tab-panel-", StringComparison.Ordinal))
+            var info = ReferenceEquals(node, element) ? node.Current : node.Cached;
+            if (info.ControlType == ControlType.Document) return false;
+            if (panel == null && (info.AutomationId ?? "").StartsWith("app-shell-tab-panel-", StringComparison.Ordinal))
                 panel = node;
         }
         return false;
     }
 
-    internal static CodexChatPane Resolve(AutomationElement document, AutomationElement[] feeds, AutomationElement focused)
+    internal static CodexChatPane Resolve(AutomationElement document, AutomationElement[] feeds, AutomationElement focused,
+        out AutomationElement identity)
     {
         AutomationElement focusPanel;
         bool inDocument = PanelFor(focused, document, out focusPanel);
         var possible = new List<AutomationElement>();
+        identity = document;
+        int mounted = 0;
         bool split = false;
         foreach (var feed in feeds)
         {
             AutomationElement panel;
+            // PanelFor also rejects nested documents. Use this same walk for
+            // identity instead of visiting every ancestor twice per feed.
             if (!PanelFor(feed, document, out panel)) continue;
+            identity = ++mounted == 1 ? feed : document;
             split |= panel != null;
             if (Equals(panel, focusPanel) && (panel == null ||
                 (feed.Current.ClassName ?? "").Split(' ').Contains("thread-scroll-container"))) possible.Add(feed);
@@ -141,6 +152,7 @@ internal sealed class CodexChatPane
         if (!split && (!inDocument || focusPanel == null)) return null;
         // A click in an empty or unrelated panel must never route to the parent.
         var selected = inDocument && possible.Count == 1 ? possible[0] : null;
+        identity = selected ?? focusPanel ?? document;
         return new CodexChatPane(document, focusPanel, selected);
     }
 
@@ -281,6 +293,7 @@ internal sealed class ActiveReply : IDisposable
                     Source = prepared.SimilarRendering ? "saved-similar" : "saved-exact";
                     NewerTurnUnfinished = unfinished;
                     page = prepared;
+                    page.CodexThreadId = id;
                     return reply;
                 }
                 AutomationElement document = null;
@@ -333,6 +346,7 @@ internal sealed class ActiveReply : IDisposable
                 NewerTurnUnfinished = unfinished;
                 page = new PageReply(window, title, reply, document, body, rendered, codexScope: scope,
                     anchorsOnly: source == "saved-similar");
+                page.CodexThreadId = id;
                 return reply;
             }
         }
@@ -883,28 +897,13 @@ internal sealed class ActiveReply : IDisposable
         return new string(cleaned);
     }
 
-    // Table links keep the value a reader sees in the cell. Preserve source
-    // coordinates for the browser and UIA paths, including surrounding tabs.
-    internal static string MaskMarkdownLinkTargets(string text)
-    {
-        return MarkdownLink.Replace(text, match => {
-            var label = match.Groups[1];
-            int start = label.Index - match.Index - 1;
-            int afterLabel = start + 1 + label.Length;
-            int end = match.Length - match.Groups["after"].Length;
-            char[] characters = match.Value.ToCharArray();
-            characters[start] = ' ';
-            MaskSpan(characters, afterLabel, end - afterLabel);
-            return new string(characters);
-        });
-    }
-
     internal static string MaskNarrationControls(AutomationElement document, TextPattern text,
         TextPatternRange body, string rendered, bool excludeEmbeddedDocuments = false, bool selected = false,
         string savedReply = null)
     {
         var links = selected ? null : new List<Tuple<int, int>>();
-        string prose = ProjectNarrationControls(document, text, body, rendered, excludeEmbeddedDocuments, links);
+        bool table;
+        string prose = ProjectNarrationControls(document, text, body, rendered, excludeEmbeddedDocuments, links, out table);
         prose = MaskFileLinkLineLabels(savedReply, rendered, prose);
         return selected ? prose : NarrationLinks.Mask(prose, links);
     }
@@ -912,14 +911,21 @@ internal sealed class ActiveReply : IDisposable
     // The full Claude reply can span several sibling ranges. Collect the rendered
     // link ranges here so their role can be decided in the context of the full reply.
     internal static string ProjectNarrationControls(AutomationElement document, TextPattern text,
-        TextPatternRange body, string rendered, bool excludeEmbeddedDocuments, List<Tuple<int, int>> links)
+        TextPatternRange body, string rendered, bool excludeEmbeddedDocuments, List<Tuple<int, int>> links,
+        out bool containsTable)
     {
+        containsTable = false;
         var scope = body.GetEnclosingElement() ?? document;
         var walker = TreeWalker.RawViewWalker;
         for (var node = scope; node != null; node = walker.GetParent(node))
         {
             var type = node.Current.ControlType;
             if (node.Equals(document) && type == ControlType.Document) break;
+            if (IsTable(type))
+            {
+                containsTable = true;
+                return MaskSpan(rendered);
+            }
             if (IsNarrationControl(type, node.Current.ClassName) || (excludeEmbeddedDocuments && type == ControlType.Document))
                 return MaskSpan(rendered);
             if (links != null && type == ControlType.Hyperlink && !LinkInTable(node))
@@ -930,6 +936,8 @@ internal sealed class ActiveReply : IDisposable
         Condition query = new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Table),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataGrid),
             new NotCondition(new PropertyCondition(AutomationElement.ClassNameProperty, "")),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolTip));
         if (excludeEmbeddedDocuments)
@@ -976,7 +984,7 @@ internal sealed class ActiveReply : IDisposable
         {
             var type = control.Cached.ControlType;
             bool embeddedDocument = excludeEmbeddedDocuments && type == ControlType.Document;
-            bool hide = embeddedDocument || IsNarrationControl(type, control.Cached.ClassName);
+            bool hide = embeddedDocument || IsTable(type) || IsNarrationControl(type, control.Cached.ClassName);
             if (!hide && (links == null || type != ControlType.Hyperlink || LinkInTable(control))) continue;
             if (excludeEmbeddedDocuments && HasDocumentParent(control, scope)) continue;
             try
@@ -987,9 +995,9 @@ internal sealed class ActiveReply : IDisposable
                     if (embeddedDocument) return MaskSpan(rendered);
                     continue;
                 }
-                // Do not classify a surrounding paragraph as a link when a provider
-                // cannot expose the link's own range.
-                if (!hide)
+                // Some providers return the entire parent for a table or link.
+                // Only suppress the range if it belongs to the requested element.
+                if (!hide || IsTable(type))
                 {
                     var owner = span.GetEnclosingElement();
                     while (owner != null && !owner.Equals(control) && !owner.Equals(scope)) owner = walker.GetParent(owner);
@@ -1024,6 +1032,7 @@ internal sealed class ActiveReply : IDisposable
                 }
                 if (hide)
                 {
+                    if (IsTable(type)) containsTable = true;
                     if (masked == null) masked = rendered.ToCharArray();
                     MaskSpan(masked, start, length);
                 }
@@ -1056,6 +1065,11 @@ internal sealed class ActiveReply : IDisposable
 
     private static readonly Regex NonvisualLabel = new Regex(@"(?:^|\s)(?:sr-only|visually-hidden|screen-reader-only)(?:\s|$)");
 
+    private static bool IsTable(ControlType type)
+    {
+        return type == ControlType.Table || type == ControlType.DataGrid;
+    }
+
     private static bool IsNarrationControl(ControlType type, string className)
     {
         return NonvisualLabel.IsMatch(className ?? "") || type == ControlType.Button ||
@@ -1068,7 +1082,7 @@ internal sealed class ActiveReply : IDisposable
         for (var parent = walker.GetParent(node); parent != null; parent = walker.GetParent(parent))
         {
             var type = parent.Current.ControlType;
-            if (type == ControlType.Table || type == ControlType.DataGrid) return true;
+            if (IsTable(type)) return true;
             if (type == ControlType.Document) break;
         }
         return false;

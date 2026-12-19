@@ -112,6 +112,7 @@ internal static class ClaudeCodeReply
             cancellation.ThrowIfCancellationRequested();
             if (FindProjectMessageRow(message) == null) continue;
             var earlier = ReadMessage(window, document, feed, codeTab, text, message, scrollScope, cancellation);
+            if (earlier.Failure == ReadReason.NoReadableText) return earlier;
             if (string.IsNullOrWhiteSpace(earlier.Text)) continue;
             earlier.EarlierReply = true;
             return earlier;
@@ -185,6 +186,7 @@ internal static class ClaudeCodeReply
         var links = new List<Tuple<int, int>>();
         TextPatternRange firstParagraph = null;
         TextPatternRange lastParagraph = null;
+        TextPatternRange lastTable = null;
         for (var child = firstChild; child != null; child = Tree.GetNextSibling(child))
         {
             cancellation.ThrowIfCancellationRequested();
@@ -199,7 +201,9 @@ internal static class ClaudeCodeReply
             if (range == null) continue;
             string rendered = range.GetText(-1);
             var localLinks = new List<Tuple<int, int>>();
-            string paragraph = ActiveReply.ProjectNarrationControls(document, text, range, rendered, true, localLinks);
+            bool containsTable;
+            string paragraph = ActiveReply.ProjectNarrationControls(document, text, range, rendered, true, localLinks, out containsTable);
+            if (containsTable) lastTable = range;
             string trimmed = paragraph.Trim();
             if (trimmed.Length == 0) continue;
             if (paragraphs.Length != 0) paragraphs.Append("\n\n");
@@ -215,16 +219,19 @@ internal static class ClaudeCodeReply
             lastParagraph = range;
         }
 
-        if (lastParagraph == null) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
+        // A completed table-only answer is silent and must still block older replies.
+        var completionAnchor = lastParagraph ?? lastTable;
+        if (completionAnchor == null) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
 
         // Projects exposes Copy on its own message toolbar. Regular Code replies
         // retain the Copy and Read aloud checks, including the adjacent final footer.
         bool complete = projectWrapper != null
-            ? HasCompletedActions(projectWrapper, text, lastParagraph, requireVisible: false, projectToolbar: true)
-            : HasCompletedActions(footer, text, lastParagraph, requireVisible: false) ||
-                HasCompletedActions(visibleActionScope, text, lastParagraph, requireVisible: true);
+            ? HasCompletedActions(projectWrapper, text, completionAnchor, requireVisible: false, projectToolbar: true)
+            : HasCompletedActions(footer, text, completionAnchor, requireVisible: false) ||
+                HasCompletedActions(visibleActionScope, text, completionAnchor, requireVisible: true);
         if (!complete) return new ReplyLookupResult(null, failure: ReadReason.NoCompletedReply);
         cancellation.ThrowIfCancellationRequested();
+        if (lastParagraph == null) return new ReplyLookupResult(null, failure: ReadReason.NoReadableText);
         var body = firstParagraph.Clone();
         body.MoveEndpointByRange(TextPatternRangeEndpoint.End, lastParagraph, TextPatternRangeEndpoint.End);
         string reply = NarrationLinks.Mask(paragraphs.ToString(), links).Trim();

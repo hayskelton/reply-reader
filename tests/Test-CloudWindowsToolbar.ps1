@@ -102,6 +102,9 @@ try {
         $withDevice = & (Join-Path $repo 'chrome/Install-ChromeReader.ps1') -ReaderPath $switchReader
         & node (Join-Path $PSScriptRoot 'cloud-windows-toolbar.cjs') $switchReader $driver $withDevice.ExtensionFolder $scratch $settings --switch
         if ($LASTEXITCODE -ne 0) { throw 'The hosted desktop player did not keep the active read across the app switch.' }
+        # Physical mouse input can prevent later synthetic windows taking foreground on Windows.
+        & node (Join-Path $PSScriptRoot 'cloud-tracker.cjs') $trackingDriver $reader $scratch --paragraph
+        if ($LASTEXITCODE -ne 0) { throw 'The hosted paragraph Play test failed.' }
     } else {
         Write-Output 'Offline build and regressions passed. HostedDesktop runs the registered host and physical click in CI.'
     }

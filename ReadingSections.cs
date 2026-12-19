@@ -28,6 +28,26 @@ internal static class ReadingSections
         @"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|etc|e\.g|i\.e|a\.m|p\.m)|\b[A-Z])\.$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    internal static bool EndsThought(string text)
+    {
+        text = text.TrimEnd();
+        return SentenceBreaks(text).Any(end => end == text.Length);
+    }
+
+    internal static IEnumerable<int> SentenceBreaks(string text)
+    {
+        int start = 0;
+        foreach (Match end in SentenceEnd.Matches(text))
+        {
+            if (text[end.Index] == '.' && Abbreviation.IsMatch(text.Substring(Math.Max(start, end.Index - 12),
+                Math.Min(12, end.Index - start) + 1))) continue;
+            int limit = end.Index + end.Length;
+            if (!ContainsWords.IsMatch(text.Substring(start, limit - start))) continue;
+            yield return limit;
+            start = limit;
+        }
+    }
+
     internal static string OpeningForBuffer(string firstSection)
     {
         if (!NarrationText.HasWords(firstSection)) return null;
@@ -59,7 +79,7 @@ internal static class ReadingSections
         var paragraph = new List<string>();
         bool[] tableRows;
         string[] projected = NarrationText.ProjectLines(HiddenMarkup.Replace(text, ""), markdown, out tableRows,
-            filterTableCitations: markdown, skipDraftHeaders: markdown);
+            skipDraftHeaders: markdown);
         string[] lines = projected.Where((line, index) => index % 2 == 0).ToArray();
         ShapeLinks(lines, tableRows, markdown, !markdown);
 
@@ -69,16 +89,6 @@ internal static class ReadingSections
             if (string.IsNullOrWhiteSpace(line) || (markdown && Rule.IsMatch(line)))
             {
                 Flush(paragraph, sections);
-                continue;
-            }
-
-            if (tableRows[index])
-            {
-                Flush(paragraph, sections);
-                // One navigation/voice section per row; keep the first cell's
-                // literal number, sign, or list-like label untouched.
-                string row = Regex.Replace(NarrationText.WithoutPadding(line), @"[ \t]+", " ").Trim();
-                if (ContainsWords.IsMatch(row)) sections.Add(row);
                 continue;
             }
 
@@ -178,7 +188,7 @@ internal static class ReadingSections
     internal static string MaskRenderedMarkers(string rendered, bool selected = false)
     {
         bool[] tableRows;
-        var lines = NarrationText.ProjectLines(rendered, false, out tableRows, filterTableCitations: !selected, skipDraftHeaders: !selected);
+        var lines = NarrationText.ProjectLines(rendered, false, out tableRows, skipDraftHeaders: !selected);
         var content = lines.Where((line, index) => index % 2 == 0).ToArray();
         ShapeLinks(content, tableRows, !selected, selected, preserveOffsets: true);
         for (int index = 0; index < lines.Length; index += 2)

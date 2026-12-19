@@ -25,6 +25,12 @@ const timings = [
 ];
 
 function checkScroll(boxes, offsets, trace) {
+  // Separate the intentional opening jump from subsequent forward following.
+  const start = offsets.filter(([at]) => at <= trace[0][0]).at(-1);
+  if (!start || start[1] < 280 || start[1] > 324)
+    throw new Error('Did not reveal the chosen reply at playback start: ' + JSON.stringify(offsets));
+  console.log('Opening moved from', offsets[0][1], 'to', start[1], 'with reply at 320');
+  offsets = offsets.slice(offsets.indexOf(start));
   const first = new Map();
   let total = 0, hits = 0, empty = 0, longest = 0, gapStart, pos = 0;
   for (const [wall, at, drawn, x, y, w, h] of trace) {
@@ -56,7 +62,7 @@ function checkScroll(boxes, offsets, trace) {
     throw new Error('Hosted follow-along lost the speaking row during scrolling.');
 }
 
-async function run(page, scrolling) {
+async function run(page, scrolling, paragraph = false) {
   const displayed = await page.locator('article').textContent();
   const boxes = await page.locator('article').evaluate(article => {
     const node = article.firstChild;
@@ -68,7 +74,13 @@ async function run(page, scrolling) {
       return [box.x, box.y, box.width, box.height].map(Math.round);
     });
   });
-  fs.writeFileSync(path.join(scratch, 'tracking.json'), JSON.stringify({text, displayed, boxes, timings:scrolling ? timings : null}));
+  if (scrolling) {
+    const initial = await page.locator('[aria-label="Conversation"]').evaluate(el => el.scrollTop);
+    for (const box of boxes) box[1] += initial;
+  }
+  fs.writeFileSync(path.join(scratch, 'tracking.json'), JSON.stringify({
+    text: paragraph ? displayed : text, displayed, boxes, paragraph, timings:scrolling ? timings : null
+  }));
   await new Promise((resolve,reject) => {
     const child = spawn(driver,[exe, scratch],{stdio:'inherit', windowsHide:true, timeout:55000});
     child.on('error', reject);
@@ -84,6 +96,16 @@ async function run(page, scrolling) {
   ]});
   try {
     const page = await browser.newPage({viewport: null});
+    if (process.argv.includes('--paragraph')) {
+      await page.setContent('<title>Reply tracking fixture</title>' +
+        '<style>article{margin:80px;width:520px;white-space:pre-wrap;font:20px/1.55 "Segoe UI"}</style>' +
+        '<article>Leave the opening paragraph alone.\n\nStart here and continue to the end.\n\nKeep this final paragraph.</article>');
+      await page.bringToFront();
+      await run(page, false, true);
+      if (await page.evaluate(() => window.scrollY || String(window.getSelection()).length))
+        throw new Error('Paragraph Play moved or selected the document.');
+      return;
+    }
     await page.setContent('<title>Reply tracking fixture</title><style>body{padding:20px;margin:0;color:black;background:white;font:20px/1.55 "Segoe UI"}article{width:640px}aside{color:red}</style>' +
       '<aside>Unrelated line outside the reply</aside><article>' + text + '</article><aside>Footer outside the reply</aside>');
     await page.bringToFront();
@@ -102,7 +124,12 @@ async function run(page, scrolling) {
       region.tabIndex = 0;
       region.style.cssText = 'height:164px;width:450px;overflow:auto;overflow-anchor:none';
       article.replaceWith(region);
-      region.append(article);
+      const prior = document.createElement('div');
+      prior.style.height = '320px';
+      prior.textContent = 'Earlier reply that must stay above the chosen answer.';
+      region.append(prior, article);
+      region.scrollTop = region.scrollHeight;
+      if (region.scrollTop <= 320) throw new Error('Opening fixture did not start below the first line.');
       window.offsets = [[Date.now(), region.scrollTop]];
       region.addEventListener('scroll', () => window.offsets.push([Date.now(), region.scrollTop]));
     });

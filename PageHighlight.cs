@@ -63,6 +63,7 @@ internal sealed class NativeWordFrame
 internal sealed partial class PageReply
 {
     private const int TextLimit = 32000;
+    internal string CodexThreadId { get; set; }
     internal readonly IntPtr Window;
     internal IList<string> Sections { get; set; }
     private readonly string title;
@@ -116,6 +117,7 @@ internal sealed partial class PageReply
         return Math.Sign(delta) * Math.Min(Math.Abs(delta), height * .55);
     }
     private string lastContext;
+    private int lastOrdinal;
     private TextPatternRange wordRange;
     private int wordIndex;
     private TextPatternRange lastResolvedRange;
@@ -138,17 +140,104 @@ internal sealed partial class PageReply
         this.renderedText = renderedText;
     }
 
+    // A Codex range can start with an embedded object or a line break.
+    // FindText and GetText then disagree about offsets. Pin the start to the
+    // actual reply endpoint and only advance the end, never outside the reply.
+    private TextPatternRange OpeningRange()
+    {
+        var token = Regex.Match(renderedText, @"[\p{L}\p{Nd}]+");
+        int count = token.Success ? Math.Min(64, token.Index + token.Length) : 1;
+        var start = TextPatternRangeEndpoint.Start;
+        var end = TextPatternRangeEndpoint.End;
+        try
+        {
+            var range = body.Clone();
+            range.MoveEndpointByRange(end, body, start);
+            range.MoveEndpointByUnit(end, TextUnit.Character, count);
+            if (range.CompareEndpoints(end, body, end) > 0) range.MoveEndpointByRange(end, body, end);
+            if (range.CompareEndpoints(start, body, start) == 0 &&
+                range.CompareEndpoints(end, body, start) > 0) return range;
+        }
+        catch (InvalidOperationException) { }
+        if (!token.Success) return null;
+        var first = body.FindText(token.Value, false, false);
+        return first != null && AtOffset(first, token) ? first : null;
+    }
+
+    // Only the explicit Read path calls this, after the final chat check.
+    // Anchor inside the verified response. Never scroll the entire document
+    // to zero or search the thread for an opening that might occur twice.
+    internal string RevealOpening(Func<bool> active)
+    {
+        if (!active() || selection || Window != Native.GetForegroundWindow()) return "inactive";
+        using (Native.PhysicalPixelScope.Enter())
+        {
+            if (body == null && (!anchorsOnly || !Bind())) return "no_range";
+            if (document == null || string.IsNullOrWhiteSpace(renderedText)) return "empty_range";
+            var first = OpeningRange();
+            if (first == null) return "no_opening";
+            var region = ConversationViewport.Find(document, body.GetEnclosingElement()) ??
+                ConversationViewport.Find(document, first.GetEnclosingElement());
+            var view = document.Current;
+            if (view.IsOffscreen || view.Name != title || !active()) return "inactive";
+            var viewport = region == null ? view.BoundingRectangle : region.Bounds(view.BoundingRectangle);
+            if (viewport.IsEmpty || viewport.Height < 40) return "no_viewport";
+            Func<bool> current = () => active() && Native.GetForegroundWindow() == Window &&
+                (viewIsCurrent == null || viewIsCurrent()) && (codexScope == null || codexScope.Mounted()) &&
+                document.Current.Name == title && body.GetText(renderedText.Length + 1) == renderedText &&
+                active() && Native.GetForegroundWindow() == Window;
+
+            // Chromium can clip an offscreen range to nothing and silently
+            // ignore ScrollIntoView. Use the verified text node's top instead.
+            var line = ReadBounds(first).FirstOrDefault(b => b.Width > 0 && b.Height >= 4);
+            if (line.Height < 4 && region != null)
+                line = region.OpeningBounds(document, body, first, viewport);
+            if (line.Height >= 4 && line.Width > 0)
+            {
+                double delta = ConversationViewport.OpeningDelta(line, viewport);
+                if (delta == 0) return "visible";
+                if (!current()) return "inactive";
+                if (region != null)
+                {
+                    PreparedLayout = null;
+                    if (region.ScrollBy(delta)) return "positioned";
+                    if (line.Top >= viewport.Top && line.Bottom <= viewport.Bottom) return "visible";
+                }
+            }
+            if (!current()) return "inactive";
+            PreparedLayout = null;
+            first.ScrollIntoView(true);
+            if (region == null) return "range";
+            // With only clipped geometry, take one bounded step in a proven
+            // direction and remeasure. No scrolling loop during playback.
+            System.Threading.Thread.Sleep(32);
+            if (!current()) return "inactive";
+            line = ReadBounds(first).FirstOrDefault(b => b.Width > 0 && b.Height >= 4);
+            if (line.Height < 4)
+            {
+                double step = region.OffscreenDelta(document, first, viewport);
+                if (step == 0 || !current() || !region.ScrollBy(step)) return "range";
+                System.Threading.Thread.Sleep(32);
+                line = ReadBounds(first).FirstOrDefault(b => b.Width > 0 && b.Height >= 4);
+                if (line.Height < 4) return "clipped";
+            }
+            double adjust = ConversationViewport.OpeningDelta(line, viewport);
+            if (adjust != 0 && current()) region.ScrollBy(adjust);
+            return "recovered";
+        }
+    }
+
     internal PageLocation Locate(int section, string[] context, Func<bool> canScroll = null)
     {
         return LocateCore(section, context, canScroll, false);
     }
 
-    internal PageLocation LocateForTracking(int section, string[] context, Func<bool> canScroll)
+    internal PageLocation LocateForTracking(int section, WordCue cue, Func<bool> canScroll)
     {
-        return LocateCore(section, context, canScroll, true);
+        return LocateCore(section, cue.Context, canScroll, true, cue.Ordinal);
     }
 
-    private PageLocation LocateCore(int section, string[] context, Func<bool> canScroll, bool smooth)
+    private PageLocation LocateCore(int section, string[] context, Func<bool> canScroll, bool smooth, int ordinal = 0)
     {
         var result = new PageLocation();
         try
@@ -170,7 +259,7 @@ internal sealed partial class PageReply
             if (words == null) IndexBody();
             if (!sectionIndex[section].HasWords)
                 return LocateInChangedSection(section, context, view.BoundingRectangle);
-            int wordIndex = SelectRange(section, context);
+            int wordIndex = ordinal > 0 ? SelectTimedRange(section, context, ordinal) : SelectRange(section, context);
             int sentence = lastSentence;
 
             bool useWord = context != null && wordRange != null;
@@ -261,6 +350,11 @@ internal sealed partial class PageReply
 
     private int SelectRange(int section, string[] context)
     {
+        return SelectTimedRange(section, context, 0);
+    }
+
+    private int SelectTimedRange(int section, string[] context, int ordinal)
+    {
         PageSection span = sectionIndex[section];
         if (section != lastSection)
         {
@@ -272,7 +366,7 @@ internal sealed partial class PageReply
             wordRange = null;
             scrollRecovery.Reset();
         }
-        int wordIndex = ResolveWord(context, span);
+        int wordIndex = ResolveWord(context, span, ordinal);
         int sentence = wordIndex < 0 ? Math.Max(0, lastSentence) :
             Array.FindIndex(sentences, candidate => candidate.Start <= wordIndex && wordIndex < candidate.End);
         if (sentence != lastSentence)
@@ -555,13 +649,14 @@ internal sealed partial class PageReply
         return new PageLocation { Word = bounds };
     }
 
-    private int ResolveWord(string[] context, PageSection span)
+    private int ResolveWord(string[] context, PageSection span, int ordinal)
     {
         if (context == null) return -1;
         string key = string.Join("\u001f", context);
-        if (key == lastContext) return wordIndex;
+        if (key == lastContext && ordinal == lastOrdinal && wordRange != null) return wordIndex;
         lastContext = key;
-        wordIndex = words.FindPageWord(context, span);
+        lastOrdinal = ordinal;
+        wordIndex = words.FindTimedWord(context, span, ordinal);
         wordRange = null;
         if (wordIndex >= 0)
         {
@@ -714,7 +809,7 @@ internal sealed partial class PageReply
         else speechText = ActiveReply.MaskFileLinkLineLabels(saved, renderedText);
         string indexedText = ReadingSections.MaskRenderedMarkers(speechText, selected: selection);
         words = new PageWords(indexedText, saved, alignmentText);
-        sectionIndex = anchorsOnly ? words.UniqueSections(Sections) : words.IndexSections(Sections);
+        sectionIndex = IndexNarration(words);
         lastSection = -1;
         sentenceRange = null;
         lastContext = null;
@@ -886,6 +981,15 @@ internal sealed partial class ConversationViewport
         return new System.Windows.Rect(viewport.Left, viewport.Top, viewport.Width, composerTop - viewport.Top);
     }
 
+    internal static double OpeningDelta(System.Windows.Rect first, System.Windows.Rect viewport)
+    {
+        if (viewport.IsEmpty || viewport.Height < 40 || first.Width <= 0 || first.Height < 4) return 0;
+        double margin = Math.Min(24, viewport.Height * .08);
+        double offset = first.Top - viewport.Top;
+        if (offset >= 0 && offset <= margin * 2 && first.Bottom <= viewport.Bottom) return 0;
+        return offset - margin;
+    }
+
     internal static double ScrollDelta(System.Windows.Rect anchor, System.Windows.Rect viewport)
     {
         if (viewport.IsEmpty || anchor.Width <= 0 || anchor.Height <= 0) return 0;
@@ -954,6 +1058,42 @@ internal sealed partial class ConversationViewport
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem),
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.HeaderItem));
+
+    internal System.Windows.Rect OpeningBounds(AutomationElement document, TextPatternRange body,
+        TextPatternRange first, System.Windows.Rect viewport)
+    {
+        object pattern;
+        if (!document.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) return System.Windows.Rect.Empty;
+        var text = (TextPattern)pattern;
+        var start = TextPatternRangeEndpoint.Start;
+        var end = TextPatternRangeEndpoint.End;
+        var needle = body.GetText(64).TrimStart(' ', '\r', '\n', '\t', '\uFFFC');
+        if (needle.Length == 0) return System.Windows.Rect.Empty;
+        var cache = new CacheRequest();
+        cache.Add(AutomationElement.NameProperty);
+        cache.Add(AutomationElement.BoundingRectangleProperty);
+        using (cache.Activate())
+        {
+            foreach (AutomationElement element in region.FindAll(TreeScope.Descendants, TextElements))
+            {
+                var info = element.Cached;
+                var box = info.BoundingRectangle;
+                if (box.Width <= 0 || box.Height < 4 || string.IsNullOrEmpty(info.Name) ||
+                    (!info.Name.StartsWith(needle, StringComparison.Ordinal) &&
+                     !needle.StartsWith(info.Name, StringComparison.Ordinal))) continue;
+                TextPatternRange span;
+                try { span = text.RangeFromChild(element); }
+                catch (ArgumentException) { continue; }
+                if (span == null || span.CompareEndpoints(start, body, start) < 0 ||
+                    span.CompareEndpoints(start, first, start) > 0 || span.CompareEndpoints(end, first, end) < 0 ||
+                    span.CompareEndpoints(end, body, end) > 0) continue;
+                // A clipped node at the viewport boundary cannot prove its first line.
+                if (Math.Abs(box.Top - viewport.Top) < 1) continue;
+                return new System.Windows.Rect(box.X, box.Y, box.Width, Math.Min(box.Height, 24));
+            }
+        }
+        return System.Windows.Rect.Empty;
+    }
 
     internal double HiddenTextDelta(AutomationElement document, TextPatternRange body, TextPatternRange target,
         System.Windows.Rect viewport)
@@ -1437,7 +1577,7 @@ internal sealed class PageWords
         return count;
     }
 
-    private static string Key(string word) { return NarrationText.WithoutPadding(word).Replace('’', '\'').ToLowerInvariant(); }
+    private static string Key(string word) { return word.Replace('’', '\'').ToLowerInvariant(); }
 }
 
 internal sealed class PageHighlight : Form
@@ -1445,10 +1585,12 @@ internal sealed class PageHighlight : Form
     internal static readonly Color Tint = Color.FromArgb(129, 104, 240);
     internal const double SentenceOpacity = 0.22;
     internal const double WordOpacity = 0.46;
+    private readonly bool wordMarker;
     private Rectangle[] visibleAreas;
 
     internal PageHighlight(bool word = false)
     {
+        wordMarker = word;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -1530,8 +1672,35 @@ internal sealed class PageHighlight : Form
         }
     }
 
+    // Native prediction and OCR can supply one box per word. Join only nearby
+    // fragments of the same line, after clipping and measured scroll shifts.
+    // Keep the original boxes for word motion, validation and replay scoring.
+    internal static Rectangle[] SentenceRows(Rectangle[] areas)
+    {
+        if (areas.Length < 2) return areas;
+        var rows = new List<Rectangle>();
+        var row = areas[0];
+        for (int i = 1; i < areas.Length; i++)
+        {
+            var box = areas[i];
+            int height = Math.Max(row.Height, box.Height);
+            int overlap = Math.Min(row.Bottom, box.Bottom) - Math.Max(row.Top, box.Top);
+            int gap = Math.Max(row.Left - box.Right, box.Left - row.Right);
+            if (overlap * 3 >= height * 2 && gap <= Math.Min(16, (height + 1) / 2))
+                row = Rectangle.Union(row, box);
+            else
+            {
+                rows.Add(row);
+                row = box;
+            }
+        }
+        rows.Add(row);
+        return rows.ToArray();
+    }
+
     internal void Place(Rectangle[] areas)
     {
+        if (!wordMarker) areas = SentenceRows(areas);
         if (IsHandleCreated && visibleAreas != null && visibleAreas.SequenceEqual(areas)) return;
         using (Native.PhysicalPixelScope.Enter())
         {
