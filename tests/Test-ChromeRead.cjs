@@ -591,6 +591,7 @@ async function run() {
     const editor = require('./Test-ChromeConfluenceEditor.cjs');
     const focused = process.argv.includes('--confluence');
     const playerOnly = process.argv.includes('--player');
+    const pagesOnly = process.argv.includes('--pages');
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rr-chrome-fixture-'));
     let context;
     try {
@@ -599,7 +600,8 @@ async function run() {
         const manifestFile = path.join(extension, 'manifest.json');
         assert.ok(!manifest.host_permissions?.includes('<all_urls>'), 'The extension does not request the <all_urls> match pattern.');
         // A synthetic driver has no toolbar gesture. Grant only these intercepted in-memory fixture origins.
-        manifest.host_permissions = ['https://mail.google.com/*', 'https://reader-fixture.atlassian.net/*', 'https://wiki-fixture.atlassian.net/*'];
+        manifest.host_permissions = ['https://mail.google.com/*', 'https://reader-fixture.atlassian.net/*', 'https://wiki-fixture.atlassian.net/*',
+            'https://guide.example.test/*', 'http://guide.example.test/*'];
         delete manifest.key;
         manifest.permissions = manifest.permissions.filter(permission => permission !== 'nativeMessaging');
         await fs.writeFile(manifestFile, JSON.stringify(manifest));
@@ -621,6 +623,10 @@ async function run() {
             return route.abort();
         });
         const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+        if (!focused && !playerOnly) {
+            await require('./Test-ChromePages.cjs')({context,worker,readFromToolbar,waitMessage,waitTarget,sameText});
+            if (pagesOnly) return;
+        }
         if (playerOnly) {
             await require('./Test-ChromePagePlayer.cjs').run({context,worker,pollWorker,selectNode,sameText,gmail,groups});
             return;

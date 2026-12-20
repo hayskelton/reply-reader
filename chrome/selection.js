@@ -35,7 +35,10 @@
   const RELATED_STORIES = '[id^="related-" i],[id*="-related-" i],section[aria-label^="related " i],[role="region"][aria-label^="related " i],.post-preview,.article-preview,.story-card';
   const ARTICLE_MODAL = '[aria-modal="true"],dialog[open]';
   const ARTICLE_GATE = '.paywall,.regwall,[data-paywall],[data-testid*="paywall" i]';
-  const ARTICLE_STRUCTURE = [ARTICLE_BODY,ARTICLE,ARTICLE_MODAL,ARTICLE_GATE,'h1'].join(',');
+  const MAIN = 'main,[role="main"]';
+  const PAGE_BODY = '#main-content,#main,#content,.main-content,#docContent,.cms-content';
+  const PAGE_BLOCK = 'p,h1,h2,h3,h4,h5,h6,blockquote,ol,ul,pre,dl,[role="paragraph"],[role="heading"]';
+  const ARTICLE_STRUCTURE = [ARTICLE_BODY,ARTICLE,ARTICLE_MODAL,ARTICLE_GATE,MAIN,PAGE_BODY,'h1,input[type="password"]'].join(',');
   const ARTICLE_OMIT = OFF_LIMITS + ',' + RELATED_STORIES + ',footer,form,figure,figcaption,time,[role="feed"],[role="dialog"],[role="complementary"],[role="contentinfo"],[rel~="author"],[itemprop~="author"],[itemprop~="datePublished"],#post-meta-bar,[class*="byline" i],.author,.post-meta,.article-meta,.entry-meta,.post-author,.article-author,.author-bio,.author-box,.toc,#toc,[class*="table-of-contents" i],[aria-label*="table of contents" i],.related,.related-posts,.related-articles,.recommended,.comments,#comments,.share,.share-buttons,.social-share,.ea-block,.advertisement,.sponsored,.newsletter-signup,.paywall,.regwall,[data-paywall],[data-reply-reader-player],[data-reply-reader-controls]';
   const EDITOR = 'input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="searchbox"],[role="combobox"]';
   const BLOCK = /^(block|flow-root|list-item|table|table-row|table-cell|flex|grid)/;
@@ -57,6 +60,10 @@
   let articleDiscoveryUntil = performance.now() + 10000;
   let hoverScope = null;
   const TABLE = 'table,[role="table"],[role="grid"],[role="treegrid"]';
+  const PAGE_OMIT = [ARTICLE_OMIT,TABLE,
+    '[role="banner"],[role="search"],[role="log"],[role="listbox"],[aria-live]:not([aria-live="off"])',
+    '.sidebar,.breadcrumb,.breadcrumbs,.pagination,.footnotes,.reflist,.references,.mw-editsection,.headerlink',
+    '#topnav,.code-example,pre:has(> code),.footer,.footer-legal,#footer,.vcard,.visually-hidden,.sr-only,.card-set,.product-tile-set'].join(',');
   const CELL = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"],[role="columnheader"]';
 
   function dataTable(el) {
@@ -426,9 +433,83 @@
       !el.querySelector('h1,table,blockquote,' + ARTICLE_BODY) && el.querySelectorAll('p').length <= 1;
   }
 
+  function blockingPrompt() {
+    return [...document.querySelectorAll(ARTICLE_MODAL + ',' + ARTICLE_GATE)].find(el => {
+      if (!rendered(el)) return false;
+      if (el.matches(ARTICLE_MODAL)) return true;
+      const rect = el.getBoundingClientRect();
+      return /^(fixed|sticky)$/.test(getComputedStyle(el).position) &&
+        rect.width >= innerWidth / 2 && rect.height >= innerHeight / 3 && onscreen(el);
+    });
+  }
+
+  function webPageAvailable() {
+    let focused = document.activeElement;
+    while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+    return !currentRoute().selectionOnly && document.designMode !== 'on' && !focused?.closest(EDITOR) &&
+      ![...document.querySelectorAll('input[type="password"]')].some(rendered);
+  }
+
+  function linkedHeadline(el) {
+    // A documentation heading often links to its own fragment. News cards
+    // instead send the reader to a different story.
+    const link = el.closest('a[href]') || el.querySelector('a[href]');
+    return link && !link.getAttribute('href').startsWith('#') &&
+      link.href.split('#')[0] !== location.href.split('#')[0] &&
+      (link.contains(el) || link.innerText.trim() === el.innerText.trim());
+  }
+
+  function endMatter(el, text) {
+    if (el.matches('h2,h3,h4,[role="heading"],p.rubric'))
+      return /^(?:external links|footnotes|further reading|references|related articles|was this (?:page )?helpful\?|see also|help improve MDN)$/i.test(text);
+    return text.length < 100 && /^(?:last (?:revised|updated|modified)|this page was last modified)\b/i.test(text);
+  }
+
+  // Ordinary documentation and help pages often have no <article> or headline.
+  // Require one continuous body of prose. Keep the actual nodes so that toolbar
+  // identity, paragraph offsets, validation and highlights use the same source.
+  function pageRoots(scope) {
+    if (!scope || scope.closest(PAGE_OMIT) || blockingPrompt()) return [];
+    const candidates = scope.querySelectorAll(PAGE_BLOCK + ',div,section');
+    // Bound passive discovery on large books, feeds and application shells.
+    if (candidates.length > 2400) return [];
+    const blocks = [], layout = new Map();
+    let prose = 0, size = 0, titles = 0, linkedHeadings = 0;
+    for (const el of candidates) {
+      if (blocks.at(-1)?.contains(el)) continue;
+      // Div-based paragraphs must own text directly and have no child blocks.
+      const plain = el.matches('div,section') && !el.matches('[role="paragraph"],[role="heading"]');
+      if (plain && (![...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && /\S/.test(n.data)) ||
+          el.querySelector(PAGE_BLOCK + ',div,section,' + TABLE))) continue;
+      const heading = el.matches('h1,h2,h3,h4,h5,h6,[role="heading"]');
+      if (el.closest(PAGE_OMIT) || (!heading && el.closest('header')) || !articleVisible(el,layout)) continue;
+      const text = el.innerText.trim();
+      if (!text) continue;
+      if (endMatter(el,text)) break;
+      if (el.matches('h1')) {
+        if (++titles > 1) return [];
+        // Discard global offers or navigation before the page title.
+        blocks.length = prose = size = 0;
+      }
+      if (heading && linkedHeadline(el) && ++linkedHeadings > 1) return [];
+      const links = heading ? [] : [...el.querySelectorAll('a[href]')];
+      if (el.closest('a[href]') || (links.length &&
+          links.map(a => a.innerText.trim()).join('').replace(/\s/g,'') === text.replace(/\s/g,''))) continue;
+      if (plain && text.length < 24) continue;
+      if (!heading && (!el.matches('pre') || document.contentType === 'text/plain') &&
+          !el.querySelector(EDITOR + ',[role="button"],button')) prose += text.length;
+      size += text.length + 1;
+      if (size > MAX_CHARS || blocks.length >= 640) return [];
+      blocks.push(el);
+    }
+    return prose >= 75 || (titles === 1 && prose >= 30) ? blocks : [];
+  }
+
   function articleRoots() {
-    if (currentRoute().selectionOnly) return [];
-    const primary = document.querySelector('main,[role="main"],#main-content') || document;
+    if (!webPageAvailable()) return [];
+    const mains = [...document.querySelectorAll(MAIN)].filter(rendered);
+    if (mains.length > 16 || uniqueRoots(mains).length > 1) return [];
+    const primary = mains[0] || document.querySelector('#main-content') || document;
     const eligible = el => !el.closest(ARTICLE_OMIT) && rendered(el);
     const namedBodies = primary.matches?.(ARTICLE_BODY) ? [primary] : primary.querySelectorAll(ARTICLE_BODY);
     if (namedBodies.length > 64) return []; // A long listing of post excerpts.
@@ -451,13 +532,25 @@
       story = candidate;
     }
     const markedMain = primary !== document && document.querySelector('meta[property="og:type" i][content="article" i]');
-    if (!story && !bodies.length && !markedMain) return [];
+    if (!story && !bodies.length && !markedMain) {
+      if (primary !== document) return pageRoots(primary);
+      const regions = [...document.querySelectorAll(PAGE_BODY)].filter(rendered);
+      if (regions.length > 16 || uniqueRoots(regions).length > 1) return [];
+      // A fragment named #content may be just one section of a much longer
+      // reference book. Do not advertise that section as the whole document.
+      if (regions.length && document.querySelectorAll('p').length > 640) return [];
+      return pageRoots(regions[0] || document.body);
+    }
     const scope = story || primary;
     const titles = editorialTitle ? [editorialTitle] : [...scope.querySelectorAll('h1,[itemprop~="headline"]')].filter(el =>
       (!story || el.closest(ARTICLE) === story) && eligible(el));
     // Some publications put the headline immediately before <article>.
     if (!titles.length && scope !== primary) titles.push(...[...primary.querySelectorAll('h1')].filter(eligible));
     const headings = uniqueRoots(titles);
+    if (!headings.length && !bodies.length && !isStoryTeaser(scope)) {
+      if (story && [...primary.querySelectorAll('p')].some(p => !story.contains(p) && eligible(p))) return [];
+      return pageRoots(scope);
+    }
     if (headings.length !== 1) return [];
     const title = headings[0];
     const candidates = bodies.length ? bodies.filter(el => scope.contains(el) && (!story || el.closest(ARTICLE) === story)) : [scope];
@@ -473,13 +566,7 @@
     const lead = [title];
     if (deck && !title.contains(deck) && !deck.contains(title) && eligible(deck) && articleVisible(deck,layout)) lead.push(deck);
 
-    const modal = [...document.querySelectorAll(ARTICLE_MODAL + ',' + ARTICLE_GATE)].find(el => {
-      if (!rendered(el)) return false;
-      if (el.matches(ARTICLE_MODAL)) return true;
-      const rect = el.getBoundingClientRect();
-      return /^(fixed|sticky)$/.test(getComputedStyle(el).position) &&
-        rect.width >= innerWidth / 2 && rect.height >= innerHeight / 3 && onscreen(el);
-    });
+    const modal = blockingPrompt();
     if (modal) {
       // Every's public access prompt has a full-screen backdrop and a bottom
       // sheet. Only the intro painted above the visible sheet is available.
@@ -492,16 +579,18 @@
     for (const body of uniqueRoots(candidates)) {
       const blocks = [];
       const semanticOwner = body.closest?.(ARTICLE) || null;
-      let prose = 0, size = lead.reduce((sum,el) => sum + el.innerText.length + 1,0);
+      let prose = 0, linkedHeadings = 0, size = lead.reduce((sum,el) => sum + el.innerText.length + 1,0);
       for (const el of body.querySelectorAll('p,h2,h3,h4,h5,h6,blockquote,ol,ul,table,[role="table"],pre,dl')) {
         if (blocks.length > 640) return [];
         if (el.closest(ARTICLE) !== semanticOwner || lead.some(root => root === el || root.contains(el)) ||
-            el.closest(ARTICLE_OMIT + ',header') ||
+            el.closest(PAGE_OMIT + ',header') ||
             (blocks.length && blocks.at(-1).contains(el)) || !articleVisible(el,layout)) continue;
+        if (el.matches('h2,h3,h4,h5,h6') && linkedHeadline(el) && ++linkedHeadings > 1) return [];
         if (el.matches('p,ul,ol') && el.querySelector('a') && ![...el.childNodes].some(node =>
           node.nodeType === Node.TEXT_NODE && /[\p{L}\p{N}]/u.test(node.data)) &&
           el.innerText.trim() === [...el.querySelectorAll('a')].map(a => a.innerText.trim()).join('\n')) continue;
         const text = el.innerText.trim();
+        if (prose && endMatter(el,text)) break;
         if (!text || /^(?:was this newsletter forwarded to you\?|subscribe to (?:our|this) newsletter\b|sign (?:in|up) to (?:read|continue)\b)/i.test(text)) continue;
         size += text.length + 1;
         if (size > MAX_CHARS) return [];
@@ -524,10 +613,15 @@
     });
   }
 
+  function standaloneParagraph(block) {
+    return webPageAvailable() && !blockingPrompt() && !block.closest(PAGE_OMIT + ',header') &&
+      articleVisible(block,new Map()) ? block : null;
+  }
+
   function articleStillVisible(read) {
-    const allowed = new Set(articleRoots()), layout = new Map();
+    const allowed = new Set(read.singleParagraph ? [standaloneParagraph(read.roots[0])] : articleRoots()), layout = new Map();
     return read.roots.every(root => allowed.has(root)) &&
-      [...read.snapshots.keys()].every(node => node.isConnected && !node.parentElement.closest(ARTICLE_OMIT) &&
+      [...read.snapshots.keys()].every(node => node.isConnected && !node.parentElement.closest(PAGE_OMIT) &&
         visibleSelectionEndpoint(node.parentElement) && articleVisible(node,layout));
   }
 
@@ -612,7 +706,11 @@
     const {source:site, draft} = currentRoute();
     if (site === 'docs' || !(el instanceof Element) || !el.isConnected) return null;
     if (site === 'web') {
-      if (toolbarTarget?.source !== 'article' || toolbarTarget.url !== location.href || el.closest(ARTICLE_OMIT)) return null;
+      if (!toolbarTarget) {
+        if (currentRoute().selectionOnly || el.closest(PAGE_OMIT + ',header')) return null;
+        return el.closest('p,li,dd,blockquote,pre,[role="paragraph"]');
+      }
+      if (toolbarTarget.source !== 'article' || toolbarTarget.url !== location.href || el.closest(PAGE_OMIT)) return null;
       // Pointer movement uses the last identified target, never a new page scan.
       for (let node = el; node; node = node.parentElement)
         if (toolbarTarget.articleBlocks.has(node)) return node;
@@ -701,7 +799,7 @@
 
   function extract(chosen, site) {
     const { roots, range, editor, selectedWebText } = chosen;
-    const omit = site === 'article' ? ARTICLE_OMIT : selectedWebText || site === 'web' ? OMIT :
+    const omit = site === 'article' ? PAGE_OMIT : selectedWebText || site === 'web' ? OMIT :
       site === 'confluence' ? OFF_LIMITS + ',' + CONFLUENCE_EXTRA : OFF_LIMITS;
     const segments = [];
     const articleLayout = site === 'article' ? new Map() : null;
@@ -777,6 +875,7 @@
     if (hoverScope?.scope !== scope || hoverScope.observer.takeRecords().length) {
       hoverScope?.observer.disconnect();
       hoverScope = null;
+      if (currentRoute().source === 'web' && !toolbarTarget && !standaloneParagraph(scope)) return false;
       const byNode = new WeakMap();
       try {
         const result = extract({roots:[scope], range:null}, currentRoute().source === 'web' ? 'article' : currentRoute().source);
@@ -937,7 +1036,7 @@
     const changes = {subtree:true,childList:true,characterData:true};
     if (site === 'gmail') changes.attributeFilter = ['data-message-id','data-legacy-message-id','data-message-body',
       'class','style','hidden','inert','aria-hidden','aria-modal','contenteditable','role'];
-    if (chosen.mode === 'article') changes.attributeFilter = ['class','style','hidden','inert','aria-hidden','aria-modal','open'];
+    if (chosen.mode === 'article') changes.attributeFilter = ['class','style','hidden','inert','aria-hidden','aria-modal','open','role','contenteditable','type'];
     observer.observe(document.documentElement,changes);
     return { ok: true, session: passage.session, text: passage.text, source: site, mode: chosen.mode };
   }
@@ -1077,7 +1176,11 @@
       if (passage) finish(false);
       const site = currentRoute().source;
       if (site === 'gmail') rememberGmailMessage(scope);
-      const chosen = site === 'confluence' || site === 'web' ? choosePassage(null) :
+      if (site === 'web' && !toolbarTarget && !standaloneParagraph(scope))
+        return {ok:false,reason:'That paragraph is no longer readable.'};
+      const chosen = site === 'web' && !toolbarTarget ?
+        {roots:[scope],range:null,mode:'article',singleParagraph:true} :
+        site === 'confluence' || site === 'web' ? choosePassage(null) :
         {roots:[scope], range:null, mode:site === 'gmail' ? 'message' : 'description'};
       const result = begin(chosen, site);
       const first = passage.segments.find(part => paragraph.contains(part.node) &&
