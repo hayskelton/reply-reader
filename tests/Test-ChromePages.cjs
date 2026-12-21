@@ -97,6 +97,31 @@ module.exports = async function testPages({context,worker,readFromToolbar,waitMe
         await page.locator('pre').evaluate(el => { el.hidden = true; });
         assert.ok(original.target);
         assert.equal((await send({type:'rr.toolbarTarget'})).target,original.target);
+        for (const code of ['<pre><code id="sample">const x = 1;</code></pre>',
+            '<pre class="language-javascript"><span id="sample">const x = 1;</span></pre>',
+            '<pre><div><code id="sample">const x = 1;</code></div></pre>',
+            '<div class="highlight"><pre><span id="sample">const x = 1;</span></pre></div>']) {
+            // Both article discovery paths must skip syntax-highlighted code,
+            // while an explicit selection in the sample remains available.
+            for (const container of ['main','article']) {
+                await open('<'+container+'>'+heading+prose+code+'</'+container+'>');
+                const target = await send({type:'rr.toolbarTarget'});
+                const read = await send({type:'rr.capture'});
+                assert.ok(read.ok,read.reason);
+                sameText(read.text,expected);
+                await page.locator('#sample').evaluate(el => { el.textContent = 'const x = 2;'; });
+                assert.equal((await send({type:'rr.toolbarTarget'})).target,target.target);
+                assert.ok((await send({type:'rr.validate',session:read.session})).ok);
+                await send({type:'rr.clear',session:read.session});
+                await page.locator('#sample').evaluate(el => getSelection().selectAllChildren(el));
+                const selected = await send({type:'rr.capture'});
+                assert.ok(selected.ok,selected.reason);
+                assert.equal(selected.text,'const x = 2;');
+                await send({type:'rr.clear',session:selected.session});
+            }
+        }
+        await open('<main>'+heading+prose+'<p>Choose <code>river-level</code> before submitting.</p></main>');
+        await check(expected+' Choose river-level before submitting.');
         await open('<main><p>Seasonal shipping offer from our store.</p>'+heading+prose+'<p>Last updated: yesterday.</p></main>');
         await check(expected);
         await open('<div>Important announcement about the new release</div><div id="docContent">'+heading+prose+'</div>'+prose);
@@ -129,6 +154,15 @@ module.exports = async function testPages({context,worker,readFromToolbar,waitMe
         await open('<main><article>'+prose+'</article><article>'+here+prose+'</article></main>');
         await decline();
         await playFromHere(end,'Record');
+        const plain = '<div><span id="here">Record</span> the water level at the same time each day.</div>';
+        await open('<main><article>'+prose+'</article><article>'+plain+'</article></main>');
+        await decline();
+        await playFromHere(end,'Record');
+        await open('<main><article>'+prose+'</article><article><form>'+plain+'</form></article></main>');
+        await decline();
+        await page.locator('#here').hover();
+        await new Promise(resolve => setTimeout(resolve,300));
+        assert.equal(await button.isVisible(),false,'Form prose must not offer paragraph Play.');
         await open('<main>'+heading+prose.repeat(700)+here+prose+'</main>');
         await decline();
         await playFromHere(end,'Record');

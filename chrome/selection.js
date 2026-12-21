@@ -63,7 +63,7 @@
   const PAGE_OMIT = [ARTICLE_OMIT,TABLE,
     '[role="banner"],[role="search"],[role="log"],[role="listbox"],[aria-live]:not([aria-live="off"])',
     '.sidebar,.breadcrumb,.breadcrumbs,.pagination,.footnotes,.reflist,.references,.mw-editsection,.headerlink',
-    '#topnav,.code-example,pre:has(> code),.footer,.footer-legal,#footer,.vcard,.visually-hidden,.sr-only,.card-set,.product-tile-set'].join(',');
+    '#topnav,.code-example,pre:has(code),pre[class*="language-" i],pre[class*="lang-" i],.highlight pre,.footer,.footer-legal,#footer,.vcard,.visually-hidden,.sr-only,.card-set,.product-tile-set'].join(',');
   const CELL = 'td,th,[role="cell"],[role="gridcell"],[role="rowheader"],[role="columnheader"]';
 
   function dataTable(el) {
@@ -465,6 +465,14 @@
     return text.length < 100 && /^(?:last (?:revised|updated|modified)|this page was last modified)\b/i.test(text);
   }
 
+  function plainPageBlock(el) {
+    // The same leaf-block test applies to full-page discovery and paragraph
+    // Play when the page contains several independent stories.
+    return el.matches('div,section') &&
+      [...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && /\S/.test(n.data)) &&
+      !el.querySelector(PAGE_BLOCK + ',div,section,' + TABLE);
+  }
+
   // Ordinary documentation and help pages often have no <article> or headline.
   // Require one continuous body of prose. Keep the actual nodes so that toolbar
   // identity, paragraph offsets, validation and highlights use the same source.
@@ -479,8 +487,7 @@
       if (blocks.at(-1)?.contains(el)) continue;
       // Div-based paragraphs must own text directly and have no child blocks.
       const plain = el.matches('div,section') && !el.matches('[role="paragraph"],[role="heading"]');
-      if (plain && (![...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && /\S/.test(n.data)) ||
-          el.querySelector(PAGE_BLOCK + ',div,section,' + TABLE))) continue;
+      if (plain && !plainPageBlock(el)) continue;
       const heading = el.matches('h1,h2,h3,h4,h5,h6,[role="heading"]');
       if (el.closest(PAGE_OMIT) || (!heading && el.closest('header')) || !articleVisible(el,layout)) continue;
       const text = el.innerText.trim();
@@ -708,7 +715,10 @@
     if (site === 'web') {
       if (!toolbarTarget) {
         if (currentRoute().selectionOnly || el.closest(PAGE_OMIT + ',header')) return null;
-        return el.closest('p,li,dd,blockquote,pre,[role="paragraph"]');
+        const semantic = el.closest('p,li,dd,blockquote,pre,[role="paragraph"]');
+        if (semantic) return semantic;
+        const plain = el.closest('div,section');
+        return plain && plainPageBlock(plain) && plain.innerText.trim().length >= 24 ? plain : null;
       }
       if (toolbarTarget.source !== 'article' || toolbarTarget.url !== location.href || el.closest(PAGE_OMIT)) return null;
       // Pointer movement uses the last identified target, never a new page scan.
