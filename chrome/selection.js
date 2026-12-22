@@ -192,6 +192,11 @@
   function filterNarration(original, sourceSegments, site, automatic) {
     const lines = [...original.matchAll(/[^\n]+/g)];
     const mail = automatic && site === 'gmail';
+    // Match displayed addresses across inline DOM nodes. Keep the original offsets
+    // for highlighting, and leave descriptive links and deliberate selections alone.
+    const pauses = /(?:\.{3,}|…)+|(?:\.\s+){2,}\.(?=\s|$)|(?<!\S)[-—=_*·•]{3,}(?!\S)/gu;
+    const mailUrl = /(?<![\p{L}\p{N}_@])(?:[-–—|·•] *)?[(<\[]?(?:https?:\/\/|www\.)[^\s<>]+>?/iu;
+    const omissions = mail ? new RegExp(mailUrl.source + '|' + pauses.source, 'giu') : pauses;
     const {ignored,opening} = mail ? mailOmissions(lines) : {ignored:new Set(),opening:-1};
     const segments = [], snapshots = new Map();
     let text = '', cursor = 0;
@@ -213,7 +218,7 @@
           snapshots.set(src.node, src.node.data);
         }
       }
-      for (const pause of field.matchAll(/(?:\.{3,}|…)+|(?:\.\s+){2,}\.(?=\s|$)|(?<!\S)[-—=_*·•]{3,}(?!\S)/gu)) {
+      for (const pause of field.matchAll(omissions)) {
         keep(pause.index);
         linePos = pause.index + pause[0].length;
       }

@@ -176,6 +176,50 @@ module.exports = async function testNarration({surface, page, worker, send, same
             sameText((await send({type:'rr.capture'})).text,exact);
         }
         await page.evaluate(() => getSelection().removeAllRanges());
+        // Shared document links in an email are often displayed as raw URLs.
+        // Keep the names and surrounding prose, including repeated names, while
+        // mapping later spoken words back across every omitted URL.
+        const firstUrl = 'https://example.test/first?key=1';
+        const secondUrl = 'https://example.test/second?key=2';
+        const bareUrl = 'https://example.test/third';
+        await replaceBody('<p>Here are the documents.</p>' +
+            '<div id="first-name">Alex Reed - <a id="first-url" href="' + firstUrl + '">' + firstUrl + '</a></div>' +
+            '<div id="second-name">Alex Reed - <a href="' + secondUrl + '">' + secondUrl + '</a></div>' +
+            '<div>Jordan Smith - <span id="bare-url">' + bareUrl + '</span></div>' +
+            '<p id="inline-url">Review https://example.test/fourth before Friday.</p>' +
+            '<p><a href="#report" id="descriptive-link">Open the report</a> for details.</p>' +
+            '<p id="after-links">Confirm receipt tomorrow.</p>');
+        const links = await send({type:'rr.capture'});
+        assert.ok(links.ok);
+        sameText(links.text, 'Here are the documents. Alex Reed Alex Reed Jordan Smith Review before Friday. Open the report for details. Confirm receipt tomorrow.');
+        const linkCues = [
+            ['first-name','Alex',links.text.indexOf('Alex Reed')],
+            ['second-name','Alex',links.text.lastIndexOf('Alex Reed')],
+            ['inline-url','before',links.text.indexOf('before Friday')],
+            ['descriptive-link','Open',links.text.indexOf('Open the report')],
+            ['after-links','Confirm',links.text.indexOf('Confirm receipt')]
+        ];
+        for (const [id,word,start] of linkCues) {
+            const cue = await send({type:'rr.cue',session:links.session,start,end:start + word.length,
+                sentenceStart:start,sentenceEnd:start + word.length});
+            assert.ok(cue.ok,'Retained word should have a valid highlight: ' + id);
+            await page.waitForFunction(({id,word}) => {
+                const node = document.getElementById(id).firstChild;
+                const offset = node.data.indexOf(word);
+                const range = [...(CSS.highlights.get('rr-spoken-word') || [])][0];
+                return range?.startContainer === node && range.endContainer === node &&
+                    range.startOffset === offset && range.endOffset === offset + word.length && range.toString() === word;
+            },{id,word},{timeout:3000});
+        }
+        await send({type:'rr.clear',session:links.session});
+        for (const [id,url] of [['first-url',firstUrl],['bare-url',bareUrl]]) {
+            await selectNode(page,'#' + id);
+            const explicit = await send({type:'rr.capture'});
+            assert.ok(explicit.ok,'An explicit URL selection remains readable.');
+            sameText(explicit.text,url);
+            await send({type:'rr.clear',session:explicit.session});
+        }
+        await page.evaluate(() => getSelection().removeAllRanges());
         const header = '<div><b>From:</b> Morgan &lt;m@example.test&gt;<br>Sent: Tuesday<br>Date: December 1<br>' +
             'To: Jordan<br>Cc: Finance<br>Bcc: Admin<br>Reply-To: assistant@example.test<br>Subject: Budget</div>';
         for (const greeting of ['Jordan,','Hi Jordan,','Good morning, Jordan!','Dear team,','Hello everyone,']) {
