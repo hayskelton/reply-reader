@@ -168,6 +168,15 @@ internal sealed class ReadRun
         Event("First audio played");
     }
 
+    // Keep the chain intact even if a second Stop arrives. WaitForLookupAsync bounds
+    // the UI wait. A cancelled waiter must never start another provider request.
+    internal static async Task DrainStoppedLookup(Task previous, CancellationToken cancellation)
+    {
+        try { await previous.ConfigureAwait(false); }
+        catch (Exception) { } // The retiring run owns its failure and result.
+        cancellation.ThrowIfCancellationRequested();
+    }
+
     internal static async Task<ReplyLookupResult> WaitForLookupAsync(Task<ReplyLookupResult> lookup, CancellationToken deadline)
     {
         using (var wait = CancellationTokenSource.CreateLinkedTokenSource(deadline))

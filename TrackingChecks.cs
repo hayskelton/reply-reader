@@ -336,8 +336,9 @@ internal static class TrackingChecks
 
     internal static bool Recovery()
     {
-        if (PageReply.RetryDue(39, true, false) || !PageReply.RetryDue(40, true, false) ||
-            !PageReply.RetryDue(100, false, true) || PageReply.RetryDue(349, false, false)) return false;
+        if (PageReply.RetryDue(24, true, false) || !PageReply.RetryDue(25, true, false) ||
+            PageReply.RetryDue(59, false, true) || !PageReply.RetryDue(60, false, true) ||
+            PageReply.RetryDue(349, false, false)) return false;
         var audio = new SpeechBuffer(1) { LocalTiming = new FollowAlong.LocalTimeline() };
         audio.BeginSection(0);
         var phrase = DecodeTimings("Read it again.", 0,1,96,2100, 1,2,2400,3900, 2,3,4200,8400);
@@ -357,6 +358,64 @@ internal static class TrackingChecks
                 words.FindTimedWord(cue.Context, span, cue.Ordinal) == 7 &&
                 words.FindTimedWord(new[] { "read", "wrong", "again" }, span, cue.Ordinal) < 0;
         }
+    }
+
+    // Synthetic 2x burst: a short recognizer horizon, two provider lookups per
+    // refresh, 50 ms until the verified frame is published, and occasional
+    // temporary missing bounds. Compare against the previous cue-only queue.
+    internal static int[] GapBenchmark(bool lookahead)
+    {
+        const int count = 36, interval = 10;
+        var script = string.Join(" ", Enumerable.Range(0, count).Select(i => "word" + i));
+        var words = new PageWords(script);
+        var map = new PageReply.Layout { Words = words, Sections = words.IndexSections(new[] { script }) };
+        var cues = Enumerable.Range(0, count).Select(i => new WordCue(i, new[] { "word" + i }) { Ordinal = i + 1 }).ToArray();
+        var boxes = Enumerable.Range(0, count).Select(i => new Rectangle(i * 30, 5, 24, 18)).ToArray();
+        var onset = new int[count + 1];
+        for (int i = 0; i < count; i++) onset[i + 1] = onset[i] + (i % 6 < 3 ? 50 : 120);
+        var misses = new System.Collections.Generic.Dictionary<int, long>();
+        PageReply.Layout pending = null;
+        int sampled = 0, shown = 0, wrong = 0, gap = 0, longest = 0, publishAt = 0;
+        for (int now = -140; now < onset[count]; now += interval)
+        {
+            if (pending != null && now >= publishAt) { map = pending; pending = null; }
+            int current = Array.FindLastIndex(onset, t => t <= now);
+            if (now % 70 == 0)
+            {
+                var plan = Enumerable.Range(Math.Max(0, current), count - Math.Max(0, current))
+                    .TakeWhile(i => onset[i] <= now + 180).Select(i => new Prediction(0, cues[i])).ToArray();
+                var queue = lookahead ? map.GeometryPriorities(plan) : map.Priorities(plan);
+                pending = map.Fork();
+                publishAt = now + 50;
+                int attempts = 0;
+                foreach (int i in queue)
+                {
+                    long missed;
+                    if (misses.TryGetValue(i, out missed))
+                    {
+                        bool live = i == current, upcoming = i == current + 1;
+                        int delay = lookahead ? PageReply.RetryAfter(live, upcoming) : live ? 40 : upcoming ? 100 : 350;
+                        if (now - missed < delay) continue;
+                    }
+                    if (++attempts > 2) break;
+                    if (i % 5 == 2 && !misses.ContainsKey(i)) { misses[i] = now; continue; }
+                    misses.Remove(i);
+                    pending.Positions[i] = new PageLocation { Word = new[] { boxes[i] } };
+                }
+            }
+            if (current < 0) continue;
+            bool unresolved;
+            var hit = map.Near(0, cues[current], out unresolved);
+            sampled++;
+            if (hit.HasWord)
+            {
+                if (hit.Word.Length != 1 || hit.Word[0] != boxes[current] || unresolved) wrong++;
+                else shown++;
+                gap = 0;
+            }
+            else { gap += interval; longest = Math.Max(gap, longest); }
+        }
+        return new[] { sampled, shown, wrong, longest };
     }
 
     internal static bool Predict()
@@ -384,6 +443,20 @@ internal static class TrackingChecks
         if (!layout.Priorities(plan).SequenceEqual(new[] { 4, 5, 8 })) return false;
         layout.Positions[4] = new PageLocation { Word = new[] { new Rectangle(50, 5, 12, 12) } };
         if (!layout.Priorities(plan).SequenceEqual(new[] { 5, 8 })) return false;
+        if (!layout.GeometryPriorities(plan).SequenceEqual(new[] { 5, 8, 6, 7 })) return false;
+        // Unresolved and partially aligned sections cannot establish a new
+        // speculative geometry window. A section boundary is never inferred.
+        var edge = new[] { new Prediction(0, new WordCue(7, new[] { "each", "morning", null })) };
+        if (!layout.GeometryPriorities(edge).SequenceEqual(new[] { 7 })) return false;
+        var unknown = new[] { new Prediction(-1, plan[0].Cue), new Prediction(0, default(WordCue)), plan[3] };
+        if (layout.GeometryPriorities(unknown).Any() || layout.Resolve(0, null, 0) != -1 ||
+            layout.Resolve(-1, plan[0].Cue.Context, 1) != -1) return false;
+        var partial = layout.Fork();
+        partial.Sections = new PageSection[2];
+        if (partial.GeometryPriorities(plan).Any()) return false;
+        var earlier = GapBenchmark(false);
+        var improved = GapBenchmark(true);
+        if (earlier[0] != improved[0] || improved[2] != 0 || improved[1] <= earlier[1] || improved[3] >= earlier[3]) return false;
         if (ConversationViewport.Movement(0, 5, 0) != ConversationViewport.StepState.Waiting ||
             ConversationViewport.Movement(0, 5, 2) != ConversationViewport.StepState.Waiting ||
             ConversationViewport.Movement(0, 5, 4.7) != ConversationViewport.StepState.Reached ||

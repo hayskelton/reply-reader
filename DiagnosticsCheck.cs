@@ -983,6 +983,25 @@ internal static class DiagnosticsCheck
             transport.Start(audio, 1);
         }
 
+        // A rapid Stop / Read waits for stale provider work, including a faulted
+        // lookup. Stop / Read / Stop / Read must leave only the last request alive.
+        var oldLookup = new TaskCompletionSource<int>();
+        using (var stoppedRetry = new CancellationTokenSource())
+        {
+            var retry = ReadRun.DrainStoppedLookup(oldLookup.Task, stoppedRetry.Token);
+            Check(!retry.IsCompleted);
+            stoppedRetry.Cancel();
+            var latest = ReadRun.DrainStoppedLookup(retry, CancellationToken.None);
+            Check(!latest.IsCompleted);
+            oldLookup.SetException(new InvalidOperationException(UnsafeMessage));
+            Check(latest.Wait(2000) && retry.IsCanceled);
+        }
+        var finishing = new TaskCompletionSource<int>();
+        var restart = ReadRun.DrainStoppedLookup(finishing.Task, CancellationToken.None);
+        Check(!restart.IsCompleted);
+        finishing.SetResult(1);
+        Check(restart.Wait(2000));
+
         var timedLookup = new ReadRun(folder);
         using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(20)))
         {

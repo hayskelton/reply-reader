@@ -46,6 +46,29 @@ internal sealed partial class PageReply
             }
         }
 
+        // Recognition may reveal only one or two future timings at 2x. Once an
+        // exact section and cue have been located, also prepare its next few
+        // printed words. Geometry alone never authorizes a word highlight or
+        // scroll: the renderer will still need the actual matching audio cue.
+        internal IEnumerable<int> GeometryPriorities(Prediction[] plan)
+        {
+            var seen = new HashSet<int>();
+            foreach (int index in Priorities(plan))
+            {
+                seen.Add(index);
+                yield return index;
+            }
+            foreach (var prediction in plan.Take(2))
+            {
+                int section = prediction.Section;
+                if (section < 0 || section >= Sections.Length || !Sections[section].HasWords) continue;
+                int index = Resolve(section, prediction.Cue.Context, prediction.Cue.Ordinal);
+                if (index < 0) continue;
+                for (int next = index + 1; next < Math.Min(index + 7, Sections[section].End); next++)
+                    if (!Positions.ContainsKey(next) && seen.Add(next)) yield return next;
+            }
+        }
+
         internal bool SameView(Layout other)
         {
             return other != null && Words == other.Words && View == other.View && Lines.SequenceEqual(other.Lines);
@@ -93,7 +116,17 @@ internal sealed partial class PageReply
     // keeping the full cooldown on distant, often offscreen predictions.
     internal static bool RetryDue(long elapsed, bool current, bool upcoming)
     {
-        return elapsed >= (current ? 40 : upcoming ? 100 : 350);
+        return elapsed >= RetryAfter(current, upcoming);
+    }
+
+    internal static int RetryAfter(bool current, bool upcoming)
+    {
+        return current ? 25 : upcoming ? 60 : 350;
+    }
+
+    internal int RetryDelay(long missed)
+    {
+        return (int)Math.Max(0L, RetryAfter(true, false) - (retry.ElapsedMilliseconds - missed));
     }
 
     internal Layout Track(Layout previous, Prediction[] plan, Func<bool> active, int budget,
@@ -108,7 +141,7 @@ internal sealed partial class PageReply
             previous.Resolve(plan[0].Section, plan[0].Cue.Context, plan[0].Cue.Ordinal);
         int second = plan.Length < 2 ? -1 :
             previous.Resolve(plan[1].Section, plan[1].Cue.Context, plan[1].Cue.Ordinal);
-        foreach (int i in previous.Priorities(plan))
+        foreach (int i in previous.GeometryPriorities(plan))
         {
             if (!timeLeft() || attempts >= 12) break;
             long missed;

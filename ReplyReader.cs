@@ -2413,12 +2413,9 @@ internal sealed partial class ReplyReader : ApplicationContext
         run.Set("app", window == IntPtr.Zero ? null : claudeDesktop ? "claude" : "codex");
         run.Set("chat_in_front", window != IntPtr.Zero && window == foreground);
         Task screenshot = claudeDesktop ? Task.CompletedTask : run.StartAttemptScreenshot(window, automaticSamplingUntil);
-        if (pendingLookup != null && !pendingLookup.IsCompleted)
-        {
-            run.Finish(ReadOutcome.Failed, ReadReason.PreviousLookupRunning);
-            Tell("Still checking the last read.", true, "PreviousLookupRunning", run.Id);
-            return;
-        }
+        // Stop can finish on the UI thread while Windows is still returning the old lookup.
+        // Pin this click's target before waiting and verify it again after the wait.
+        Task retiringLookup = pendingLookup != null && !pendingLookup.IsCompleted ? pendingLookup : null;
         if (window == IntPtr.Zero)
         {
             run.Finish(ReadOutcome.Failed, ReadReason.NoReadWindow);
@@ -2477,7 +2474,7 @@ internal sealed partial class ReplyReader : ApplicationContext
                 if (claudeDesktop && !capture.IsCompleted)
                     await Task.WhenAny(capture, Task.Delay(350)).ConfigureAwait(false);
                 var verified = await VerifyReply(window, current, deadline.Token, allowExposed: !tileVisible,
-                    requestedPane: requestedPane, click: run, paragraph: paragraph).ConfigureAwait(false);
+                    requestedPane: requestedPane, click: run, paragraph: paragraph, retiringLookup: retiringLookup).ConfigureAwait(false);
                 if (!claudeDesktop && tileVisible && current == null && !verified.Selected && verified.Failure != ReadReason.TargetChanged)
                     return new ReplyLookupResult(null, failure: ReadReason.ChatTitleUnavailable);
                 return verified;
@@ -2587,15 +2584,20 @@ internal sealed partial class ReplyReader : ApplicationContext
 
     private async Task<ReplyLookupResult> VerifyReply(IntPtr window, ChatTarget target, CancellationToken cancellation,
         bool allowExposed = false, ClaudePane requestedPane = ClaudePane.None, ReadRun click = null,
-        ParagraphRequest paragraph = null)
+        ParagraphRequest paragraph = null, Task retiringLookup = null)
     {
         var elapsed = Stopwatch.StartNew();
+        if (retiringLookup != null)
+        {
+            if (target == null) return new ReplyLookupResult(null, failure: ReadReason.TargetChanged);
+            await ReadRun.DrainStoppedLookup(retiringLookup, cancellation).ConfigureAwait(false);
+        }
         bool immediate = replyLookupGate.Wait(0, cancellation);
         if (!immediate) await replyLookupGate.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
             IntPtr currentWindow;
-            bool fresh = click != null && immediate && target != null && !target.IsClaudeCode &&
+            bool fresh = retiringLookup == null && click != null && immediate && target != null && !target.IsClaudeCode &&
                 target.Window == window && Native.GetForegroundWindow() == window;
             if (!fresh)
             {

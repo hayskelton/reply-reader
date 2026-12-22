@@ -300,21 +300,43 @@ internal sealed class ActiveReply : IDisposable
                 string rendered = null;
                 TextPatternRange body = null;
                 bool similar = false;
+                bool searchedCurrent = false;
                 // The saved answer is already authoritative. Check the latest
-                // bounded turn before walking old answers or reading a whole chat.
+                // bounded turn before walking old answers, using the same marker
+                // snapshot for both passes instead of reading the latest body twice.
                 if (!unfinished && scope == null && Native.CanReadWindow(window))
                 {
                     document = primary;
                     if (document != null && !document.Current.IsOffscreen && document.Current.Name == title)
-                        body = FindLatestForHighlight(document, reply,
+                    {
+                        searchedCurrent = true;
+                        body = FindSavedForHighlight(document, reply,
                             () => !cancellation.IsCancellationRequested && Native.CanReadWindow(window),
                             out rendered, out similar);
+                        if (body != null && document.Current.Name != title)
+                        {
+                            body = null;
+                            rendered = null;
+                        }
+                    }
                 }
                 cancellation.ThrowIfCancellationRequested();
                 if (body == null)
                 {
                     similar = false;
-                    body = FindOpenReply(window, title, reply, out document, out rendered, scope);
+                    if (!searchedCurrent)
+                        body = FindOpenReply(window, title, reply, out document, out rendered, scope);
+                    else
+                    {
+                        var fresh = OpenDocument(window);
+                        // A remounted document may expose different ranges. Retry only on
+                        // a new document with the same title, as in the unbounded lookup.
+                        if (fresh != null && fresh.Current.Name == title && !fresh.Equals(document))
+                            body = FindRenderedReply(fresh, null, reply,
+                                () => !cancellation.IsCancellationRequested && Native.CanReadWindow(window),
+                                out rendered, false);
+                        document = fresh;
+                    }
                 }
                 string source = body == null ? null : similar ? "saved-similar" : "saved-exact";
                 if (source == null && Native.CanReadWindow(window))
@@ -574,8 +596,15 @@ internal sealed class ActiveReply : IDisposable
         return FindRenderedCore(document, null, reply, current, out rendered, true, out similar);
     }
 
+    internal static TextPatternRange FindSavedForHighlight(AutomationElement document, string reply,
+        Func<bool> current, out string rendered, out bool similar)
+    {
+        return FindRenderedCore(document, null, reply, current, out rendered, true, out similar, fallbackExact: true);
+    }
+
     private static TextPatternRange FindRenderedCore(AutomationElement document, CodexChatPane scope,
-        string reply, Func<bool> current, out string rendered, bool anchorsOnly, out bool similar)
+        string reply, Func<bool> current, out string rendered, bool anchorsOnly, out bool similar,
+        bool fallbackExact = false)
     {
         similar = false;
         rendered = null;
@@ -621,14 +650,16 @@ internal sealed class ActiveReply : IDisposable
 
         // With no unique saved chat, use only the newest completed reply exposed in the open chat.
         // A later assistant block without controls may still be generating.
-        if (author != null && (anchorsOnly || requireVisibleFooter)) return null;
+        if (author != null && (anchorsOnly || requireVisibleFooter) && !fallbackExact) return null;
         string expected = reply == null ? null : NormalizeReply(reply);
-        int earliest = latestOnly ? candidates.Count - 1 : 0;
+        int earliest = latestOnly && !fallbackExact ? candidates.Count - 1 : 0;
         for (int index = candidates.Count - 1; index >= earliest && index >= 0; index--)
         {
             if (!current()) return null;
             var candidate = candidates[index];
-            if (latestOnly)
+            bool latest = latestOnly && index == candidates.Count - 1 && (!fallbackExact || author == null);
+            bool allowSimilar = anchorsOnly && latest;
+            if (latest)
             {
                 var action = candidate.Item3.Current;
                 var walker = TreeWalker.RawViewWalker;
@@ -636,7 +667,11 @@ internal sealed class ActiveReply : IDisposable
                 if (!action.IsEnabled || (requireVisibleFooter && action.IsOffscreen) || group == null ||
                     (anchorsOnly && HasDocumentParent(candidate.Item1, document)) ||
                     !group.Equals(walker.GetParent(candidate.Item2)) ||
-                    !group.Equals(walker.GetParent(candidate.Item3))) return null;
+                    !group.Equals(walker.GetParent(candidate.Item3)))
+                {
+                    if (!fallbackExact) return null;
+                    allowSimilar = false;
+                }
                 if (requireVisibleFooter)
                 {
                     var viewport = ConversationViewport.Find(document, candidate.Item3);
@@ -650,14 +685,15 @@ internal sealed class ActiveReply : IDisposable
             body.MoveEndpointByRange(TextPatternRangeEndpoint.Start, body, TextPatternRangeEndpoint.End);
             body.MoveEndpointByRange(TextPatternRangeEndpoint.End, end, TextPatternRangeEndpoint.Start);
             string visible = ReadReplyBody(document, text, candidate.Item2, body);
-            if (expected != null && !MatchesVisibleReply(expected, NormalizeReply(visible)))
+            string normalizedVisible = expected == null ? null : NormalizeReply(visible);
+            if (expected != null && !MatchesVisibleReply(expected, normalizedVisible))
             {
                 string cleaned = ReadWithoutReplyButtons(document, text, body, -1, visible);
-                if (!MatchesRenderedReply(reply, cleaned))
+                string turn = ReferenceEquals(cleaned, visible) ? normalizedVisible : NormalizeReply(cleaned);
+                if (!MatchesRenderedNormalized(reply, cleaned, expected, turn))
                 {
-                    if (!anchorsOnly) continue;
+                    if (!allowSimilar) continue;
                     // A whole-chat match alone cannot identify the rendered turn.
-                    string turn = NormalizeReply(cleaned);
                     if (Similarity(expected, turn) < 0.8 || Similarity(turn, expected) < 0.8) continue;
                     similar = true;
                 }
@@ -687,8 +723,11 @@ internal sealed class ActiveReply : IDisposable
 
     internal static bool MatchesRenderedReply(string reply, string renderedText)
     {
-        string expected = NormalizeReply(reply);
-        string rendered = NormalizeReply(renderedText);
+        return MatchesRenderedNormalized(reply, renderedText, NormalizeReply(reply), NormalizeReply(renderedText));
+    }
+
+    private static bool MatchesRenderedNormalized(string reply, string renderedText, string expected, string rendered)
+    {
         if (MatchesVisibleReply(expected, rendered)) return true;
 
         string masked = MaskFileLinkLineLabels(reply, renderedText);

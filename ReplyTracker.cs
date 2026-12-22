@@ -395,10 +395,13 @@ internal sealed class ReplyTracker : IDisposable
                 unbound = 0;
                 var live = latest;
                 if (live == null || !live.Playing || live.Epoch != request.Epoch || !active()) return;
+                int liveIndex = updated.Resolve(live.Section, live.Cue.Context, live.Cue.Ordinal);
+                long missed;
                 if (ScrollOrRecover(live, published)) wait = 0;
-                else if (updated.Priorities(live == current ? plan : Plan(live)).Any(i => !retries.ContainsKey(i))) wait = 0;
+                else if (updated.GeometryPriorities(live == current ? plan : Plan(live)).Any(i => !retries.ContainsKey(i))) wait = 0;
                 else if (live.Cue.Context != null && !live.Cue.BetweenWords &&
-                    retries.ContainsKey(updated.Resolve(live.Section, live.Cue.Context, live.Cue.Ordinal))) wait = 32;
+                    liveIndex >= 0 && !updated.Positions.ContainsKey(liveIndex) &&
+                    retries.TryGetValue(liveIndex, out missed)) wait = Math.Max(15, page.RetryDelay(missed));
                 else if (plan.Length > 0 || updated.SpanIndex >= updated.Spans.Length) wait = 64;
             }
         }
@@ -506,7 +509,7 @@ internal sealed class ReplyTracker : IDisposable
         {
             var fresh = map.Fork();
             fresh.Positions[index] = result;
-            Publish(current, fresh, published);
+            if (Publish(current, fresh, published) != null) retries.Remove(index);
         }
         return false;
     }

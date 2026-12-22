@@ -4,11 +4,15 @@ Reply Reader reads completed replies aloud in Codex and the **Code** tab of Clau
 
 Reply Reader skips data tables and continues with the surrounding text. In Codex and Claude, automatic reads also skip grouped email draft details such as From, To, Subject and Attachments. They skip detached navigation links and citations while keeping links that complete a sentence. Select text to read a skipped link or header.
 
-[Download Windows preview 12](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.12) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
+[Download Windows preview 13](https://github.com/hayskelton/reply-reader/releases/tag/v0.1.0-preview.13) · [Set up Hazel locally](#local-voices) · [Review the code](#review-the-code)
+
+## Changes in preview 13
+
+Codex reuses more of the work it does to locate a long reply. If you press Stop and immediately press Read, the reader waits for the previous lookup to finish and checks the conversation again. At 2×, the reader prepares upcoming word positions and retries missing positions sooner.
 
 ## First read on Windows
 
-1. Download `ReplyReader-0.1.0-preview.12-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
+1. Download `ReplyReader-0.1.0-preview.13-windows-x64.zip` from the release assets. Extract it to a folder you can keep. The executable is unsigned. Normal-speed playback works without FFmpeg.
 2. Choose a voice. For **Hazel**, follow [Local voices](#local-voices). No API key is needed. For the default **Marin** voice, copy `.env.example` to `.env.local` beside `Codex Reply Reader.exe` and add your [OpenAI API project key](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key) after `OPENAI_API_KEY=`. API billing applies. You can also [configure a compatible speech service](#hosted-speech-api-or-local-neural-model). Keep `.env.local` private.
 3. Open `Codex Reply Reader.exe`. Open **…** on the tile and choose **Voice**. During playback or a pause, **Next voice** saves your choice for the following read. Jumping to another section keeps the current voice.
 4. Bring a completed reply into view in Codex or Claude Code, then press **Read** or **Ctrl+Shift+F9**. Try sample text first. Press the shortcut again to pause or resume. **Ctrl+Shift+F10** stops playback.
@@ -146,7 +150,7 @@ Turning these options off stops new capture. The reader cleans up transcripts an
 
 ### Chrome
 
-The preview 12 ZIP includes extension 1.8.2. On an article, tutorial or help page with one clear body of text, press **Read** to start at the beginning. To start farther down, hover over a paragraph and click **Play**. The reader skips recognizable menus, forms, tables, code examples and footers. Changes inside supported syntax-highlighted code panels leave the surrounding read intact. Select the code explicitly to hear it.
+The preview 13 ZIP includes extension 1.8.2. On an article, tutorial or help page with one clear body of text, press **Read** to start at the beginning. To start farther down, hover over a paragraph and click **Play**. The reader skips recognizable menus, forms, tables, code examples and footers. Changes inside supported syntax-highlighted code panels leave the surrounding read intact. Select the code explicitly to hear it.
 
 On a page with several stories or a document too long for a single read, click **Play** beside a readable paragraph to hear just that paragraph. You can also select an excerpt and press **Read**.
 
