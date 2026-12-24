@@ -624,8 +624,8 @@ internal sealed partial class ReplyReader : ApplicationContext
         HighlightReplay recording = null;
         if (pageSamples != null && replayEnabled && captureSpeechTranscripts)
         {
-            recording = new HighlightReplay(SettingsFolder, run.Id, target.Sections,
-                claudeSampleWindow == IntPtr.Zero ? "codex" : "claude", VoiceId);
+            recording = run.CreateHighlightReplay(target.Sections,
+                claudeSampleWindow == IntPtr.Zero ? "codex" : "claude");
             run.Set("highlight_replay", true);
         }
         tracker = new ReplyTracker(target, followAlong, run, followClock, recording);

@@ -34,6 +34,15 @@ internal sealed class ReadRun
     private readonly Dictionary<string, object> facts = new Dictionary<string, object>();
     private readonly Dictionary<string, int> counts = new Dictionary<string, int>();
 
+    // The configured default can differ from the voice selected for this thread.
+    // Replays and summaries must use the same per-read value, even after a pause.
+    internal HighlightReplay CreateHighlightReplay(IList<string> sections, string app)
+    {
+        object voice;
+        lock (facts) facts.TryGetValue("voice_engine", out voice);
+        return new HighlightReplay(folder, id, sections, app, voice as string);
+    }
+
     internal void Set(string name, object value)
     {
         lock (facts) facts[name] = value;

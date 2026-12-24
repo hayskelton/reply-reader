@@ -974,6 +974,13 @@ internal static class DiagnosticsCheck
         CheckSpeech(folder, HttpStatusCode.OK, "");
 
         var playback = new ReadRun(folder) { Stage = ReadStage.SpeechGeneration };
+        playback.Set("voice_before", "hazel");
+        playback.Set("voice_engine", "dean");
+        var voiceReplay = playback.CreateHighlightReplay(new[] { "Synthetic example." }, "codex");
+        voiceReplay.Tick(new ReplayTick { At = 1, Speed = 2 });
+        voiceReplay.Finish().GetAwaiter().GetResult();
+        var replayFile = Path.Combine(HighlightReplay.Root(folder), playback.Id + ".rrp");
+        Check(HighlightReplay.Read(replayFile).First().Voice == "dean");
         using (var transport = new PlaybackTransport((message, active) => { },
             (message, error) => playback.Finish(ReadOutcome.Failed, ReadReason.PlaybackError, error, ReadStage.Playback),
             () => { throw new InvalidOperationException(UnsafeMessage); }))
